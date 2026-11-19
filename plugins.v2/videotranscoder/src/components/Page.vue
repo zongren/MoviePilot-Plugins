@@ -246,6 +246,13 @@ const cpuChips = computed(() => ['h264', 'hevc', 'av1', 'vp9'].map(codec => {
   }
 }))
 
+const planBitDepthLabel = computed(() => {
+  if (options.hdr === 'tonemap') return '8-bit（HDR→SDR）'
+  if (options.pixel_format === '10bit') return '10-bit'
+  if (options.pixel_format === '8bit') return '8-bit'
+  return '位深自动'
+})
+
 const planHint = computed(() => {
   if (!capsLoaded.value) return '正在检测 ffmpeg 与 GPU 能力…'
   const codec = options.codec
@@ -255,7 +262,7 @@ const planHint = computed(() => {
   const support = asObject(nvenc.value[codec])
   const needTenBit = options.pixel_format === '10bit'
   if (support.available && (!needTenBit || support.ten_bit)) {
-    return `将优先使用 GPU 编码：${support.name}（${needTenBit ? '10-bit' : '8-bit'}）`
+    return `将优先使用 GPU 编码：${support.name}（${planBitDepthLabel.value}）`
   }
   if (options.acceleration === 'nvenc') {
     return `NVENC 不可用：${support.reason || support.ten_bit_reason || '请查看上方硬件提示'}`
@@ -993,6 +1000,15 @@ onBeforeUnmount(() => {
             </div>
           </VAlert>
 
+          <VAlert v-if="!providerEnabled" type="warning" variant="tonal" density="compact" class="mt-3">
+            <div class="d-flex align-center flex-wrap" style="gap: 8px;">
+              <span>插件尚未启用，无法加入转码队列。请先到配置页打开“启用插件”并保存。</span>
+              <VBtn size="small" variant="text" prepend-icon="mdi-cog-outline" @click="emit('switch')">
+                去配置页
+              </VBtn>
+            </div>
+          </VAlert>
+
           <div class="vt-submit-row">
             <VBtn variant="text" prepend-icon="mdi-restore" @click="resetOptions">恢复默认参数</VBtn>
             <VSpacer />
@@ -1004,7 +1020,7 @@ onBeforeUnmount(() => {
               :disabled="!canSubmit"
               @click="addJobs"
             >
-              加入转码队列（{{ sourceCount }}）
+              {{ providerEnabled ? `加入转码队列（${sourceCount}）` : '插件未启用' }}
             </VBtn>
           </div>
           <VAlert v-if="errors.create" type="error" variant="tonal" density="compact" class="mt-2">

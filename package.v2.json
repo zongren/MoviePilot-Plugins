@@ -47,14 +47,15 @@
         "name": "视频转码（VideoTranscoder）",
         "description": "将指定视频转码/压缩到目标容器、编码、分辨率、帧率与质量；优先使用 NVIDIA NVENC/NVDEC，显卡不支持的编码自动回退 CPU。",
         "labels": "转码,压缩",
-        "version": "1.0.0",
+        "version": "1.0.1",
         "icon": "convert.png",
         "author": "TimoYoung",
         "level": 1,
         "v2": true,
         "system_version": ">=2.10.0",
         "history": {
-          "v1.0.0": "首个版本：按文件转码/压缩（容器、H.264/HEVC/AV1/VP9、质量/码率、分辨率、帧率、音频、字幕、HDR）；NVENC/NVDEC 加速与 CPU 自动回退；真实硬件能力探测；后台队列、进度、取消/重试与通知；Vue 管理页。"
+          "v1.0.0": "首个版本：按文件转码/压缩（容器、H.264/HEVC/AV1/VP9、质量/码率、分辨率、帧率、音频、字幕、HDR）；NVENC/NVDEC 加速与 CPU 自动回退；真实硬件能力探测；后台队列、进度、取消/重试与通知；Vue 管理页。",
+          "v1.0.1": "修复 10-bit 源在“位深自动”时提示 8-bit 的误导；插件未启用时在提交按钮旁明确提示原因并提供配置页入口。"
         }
       }
 }
