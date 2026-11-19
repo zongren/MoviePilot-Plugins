@@ -42,5 +42,19 @@
           "v1.0.5": "修复扫描误报：支持蓝光 BDMV 目录型媒体 inode 展开、整理历史缺失 hash 时按来源路径兜底、单文件非视频（.exe 等）不再计入种子",
           "v1.0.6": "新增无任务残留文件扫描（任务已删除但文件还在）与清理页；单次手动删除上限提高到 1000 项"
         }
+      },
+      "VideoTranscoder": {
+        "name": "视频转码（VideoTranscoder）",
+        "description": "将指定视频转码/压缩到目标容器、编码、分辨率、帧率与质量；优先使用 NVIDIA NVENC/NVDEC，显卡不支持的编码自动回退 CPU。",
+        "labels": "转码,压缩",
+        "version": "1.0.0",
+        "icon": "convert.png",
+        "author": "TimoYoung",
+        "level": 1,
+        "v2": true,
+        "system_version": ">=2.10.0",
+        "history": {
+          "v1.0.0": "首个版本：按文件转码/压缩（容器、H.264/HEVC/AV1/VP9、质量/码率、分辨率、帧率、音频、字幕、HDR）；NVENC/NVDEC 加速与 CPU 自动回退；真实硬件能力探测；后台队列、进度、取消/重试与通知；Vue 管理页。"
+        }
       }
 }

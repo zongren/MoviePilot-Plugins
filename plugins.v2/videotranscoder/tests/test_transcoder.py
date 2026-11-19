@@ -1,0 +1,383 @@
+"""VideoTranscoder 队列状态机、进度解析与回退流程测试。
+
+假 ffmpeg 脚本会输出真实格式的 ``-progress`` 行并写入输出文件，因此不需要 GPU，
+也不依赖真实编码器。
+
+运行：``python3 plugins.v2/videotranscoder/tests/test_transcoder.py``
+"""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import stat
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+PLUGIN_ROOT = pathlib.Path(__file__).resolve().parents[1]
+if str(PLUGIN_ROOT) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT))
+
+from config import PluginConfig  # noqa: E402
+from hardware import Capabilities, EncoderSupport  # noqa: E402
+from media import AudioStream, MediaInfo, VideoStream  # noqa: E402
+from transcoder import (  # noqa: E402
+    TranscodeManager,
+    parse_number,
+    parse_out_time,
+    parse_speed,
+)
+
+
+FAKE_FFMPEG = """#!/usr/bin/env python3
+import os
+import sys
+import time
+
+def main():
+    args = sys.argv[1:]
+    output = args[-1] if args else ""
+    state = os.environ.get("FAKE_FFMPEG_STATE", "")
+    fails = int(os.environ.get("FAKE_FFMPEG_FAILS", "0") or 0)
+    sleep_seconds = float(os.environ.get("FAKE_FFMPEG_SLEEP", "0") or 0)
+    count = 0
+    if state:
+        try:
+            count = int(open(state).read().strip() or "0")
+        except Exception:
+            count = 0
+        count += 1
+        open(state, "w").write(str(count))
+    if count and count <= fails:
+        print("NVENC failed: provided device cannot encode (fake)", file=sys.stderr)
+        return 1
+    if sleep_seconds > 0:
+        deadline = time.time() + sleep_seconds
+        while time.time() < deadline:
+            print("out_time=00:00:00.500000")
+            print("speed=1.0x")
+            print("fps=30.0")
+            print("bitrate=1000.0kbits/s")
+            print("progress=continue")
+            sys.stdout.flush()
+            time.sleep(0.1)
+    else:
+        print("out_time=00:00:01.000000")
+        print("speed=2.0x")
+        print("fps=30.0")
+        print("bitrate=1234.5kbits/s")
+        print("progress=continue")
+        print("out_time=00:00:02.000000")
+        print("speed=2.0x")
+        print("progress=continue")
+        print("out_time=00:00:02.000000")
+        print("progress=end")
+    sys.stdout.flush()
+    with open(output, "wb") as handle:
+        handle.write(b"fake-encoded-output")
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())
+"""
+
+
+def fake_caps(nvenc: bool = True) -> Capabilities:
+    return Capabilities(
+        ffmpeg_available=True,
+        ffprobe_available=True,
+        ffmpeg_version="fake",
+        hwaccels={"cuda"} if nvenc else set(),
+        filters={"scale", "fps", "format"},
+        nvenc={
+            "h264": EncoderSupport("h264_nvenc", nvenc, "" if nvenc else "不可用", False),
+            "hevc": EncoderSupport("hevc_nvenc", nvenc, "" if nvenc else "不可用", False),
+            "av1": EncoderSupport("av1_nvenc", False, "不可用", False),
+        },
+        cpu={
+            "h264": {"encoder": "libx264", "available": True},
+            "hevc": {"encoder": "libx265", "available": True},
+            "av1": {"encoder": "libsvtav1", "available": True},
+            "vp9": {"encoder": "libvpx-vp9", "available": True},
+        },
+    )
+
+
+def fake_media(path: str) -> MediaInfo:
+    return MediaInfo(
+        path=path,
+        container="mkv",
+        duration=2.0,
+        size=1024,
+        video=VideoStream(index=0, codec="h264", width=640, height=360, pix_fmt="yuv420p", bit_depth=8, fps=30, fps_text="30"),
+        audio=[AudioStream(index=1, codec="aac", channels=2)],
+    )
+
+
+class ProgressParsingTest(unittest.TestCase):
+    def test_parse_out_time(self):
+        self.assertEqual(parse_out_time("00:00:10.500000"), 10.5)
+        self.assertEqual(parse_out_time("01:02:03.250000"), 3723.25)
+        self.assertEqual(parse_out_time("1000000"), 1.0)
+        self.assertIsNone(parse_out_time("N/A"))
+        self.assertIsNone(parse_out_time(""))
+
+    def test_parse_speed_and_number(self):
+        self.assertEqual(parse_speed("2.35x"), 2.35)
+        self.assertIsNone(parse_speed("N/A"))
+        self.assertEqual(parse_number("30.00"), 30.0)
+        self.assertEqual(parse_number("1234.5kbits/s"), 1234.5)
+        self.assertIsNone(parse_number("N/A"))
+
+    def test_handle_progress_line(self):
+        manager = TranscodeManager(
+            config_getter=PluginConfig,
+            load_jobs=lambda: [],
+            save_jobs=lambda jobs: None,
+        )
+        job = {"id": "test", "progress": 0}
+        state = {}
+        manager._handle_progress_line(job, "out_time=00:00:10.000000\n", 100, state)
+        manager._handle_progress_line(job, "speed=2.0x\n", 100, state)
+        manager._handle_progress_line(job, "fps=30.0\n", 100, state)
+        manager._handle_progress_line(job, "progress=continue\n", 100, state)
+        self.assertEqual(job["progress"], 10.0)
+        self.assertEqual(job["speed"], 2.0)
+        self.assertEqual(job["fps"], 30.0)
+        self.assertEqual(job["eta_seconds"], 45)
+        self.assertEqual(state["progress"], "continue")
+        manager.stop()
+
+
+class ManagerTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="videotranscoder-manager-")
+        self.root = pathlib.Path(self.temp.name)
+        self.source = self.root / "source.mkv"
+        self.source.write_bytes(b"source-data")
+        self.output = self.root / "out"
+        self.fake_ffmpeg = self.root / "ffmpeg"
+        self.fake_ffmpeg.write_text(FAKE_FFMPEG)
+        self.fake_ffmpeg.chmod(self.fake_ffmpeg.stat().st_mode | stat.S_IXUSR)
+        self.state_file = self.root / "state.txt"
+        self.jobs = []
+        self.messages = []
+        self.manager = None
+
+    def tearDown(self):
+        if self.manager:
+            self.manager.stop()
+        self.temp.cleanup()
+
+    def make_config(self, **overrides) -> PluginConfig:
+        data = {
+            "enabled": True,
+            "notify": True,
+            "allowed_roots": [str(self.root)],
+            "ffmpeg_path": str(self.fake_ffmpeg),
+            "ffprobe_path": "ffprobe",
+            "output_mode": "directory",
+            "output_dir": str(self.output),
+            "acceleration": "auto",
+            "notify": True,
+        }
+        data.update(overrides)
+        return PluginConfig.from_dict(data)
+
+    def make_manager(self, config: PluginConfig, caps: Capabilities | None = None) -> TranscodeManager:
+        def load():
+            return self.jobs
+
+        def save(items):
+            self.jobs[:] = items
+
+        self.manager = TranscodeManager(
+            config_getter=lambda: config,
+            load_jobs=load,
+            save_jobs=save,
+            notify=lambda title, text: self.messages.append((title, text)),
+            probe_func=lambda ffprobe, path: (fake_media(path), ""),
+            caps_func=lambda ffmpeg, ffprobe, force=False, log=None: caps or fake_caps(),
+            verify_func=lambda path: (os.path.isfile(path) and os.path.getsize(path) > 1, "空输出"),
+        )
+        return self.manager
+
+    def wait_status(self, statuses, timeout: float = 15.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            snapshot = self.manager.snapshot()
+            if snapshot["jobs"] and snapshot["jobs"][0]["status"] in statuses:
+                return snapshot["jobs"][0]
+            time.sleep(0.05)
+        self.fail(f"等待状态 {statuses} 超时：{self.manager.snapshot()}")
+
+    def test_cpu_job_completes(self):
+        config = self.make_config(acceleration="cpu")
+        manager = self.make_manager(config)
+        result = manager.add_jobs(
+            [str(self.source)],
+            {"container": "mkv", "codec": "h264", "preset": "veryfast", "audio_codec": "copy"},
+        )
+        self.assertTrue(result["success"], result)
+        self.assertEqual(len(result["created"]), 1)
+        job = self.wait_status({"completed", "failed", "cancelled"})
+        self.assertEqual(job["status"], "completed")
+        self.assertEqual(job["progress"], 100.0)
+        self.assertEqual(job["encoder"], "libx264")
+        self.assertTrue((self.output / "source.transcoded.mkv").is_file())
+        self.assertTrue(any("完成" in title for title, _ in self.messages))
+
+    def test_fallback_to_cpu_after_nvenc_failures(self):
+        config = self.make_config(acceleration="auto")
+        manager = self.make_manager(config, fake_caps(nvenc=True))
+        with mock.patch.dict(
+            os.environ,
+            {
+                "FAKE_FFMPEG_STATE": str(self.state_file),
+                "FAKE_FFMPEG_FAILS": "2",
+            },
+        ):
+            result = manager.add_jobs([str(self.source)], {"container": "mkv", "codec": "hevc"})
+            self.assertTrue(result["success"], result)
+            job = self.wait_status({"completed", "failed", "cancelled"}, timeout=20)
+        self.assertEqual(job["status"], "completed", job)
+        self.assertEqual(job["attempt"], 3)
+        self.assertTrue(job["fallback_used"])
+        self.assertEqual(job["encoder"], "libx265")
+        self.assertEqual(len(job["attempt_history"]), 2)
+        self.assertTrue(any("自动重试" in warning for warning in job["warnings"]))
+        self.assertTrue(any("完成" in title for title, _ in self.messages))
+
+    def test_failed_job_and_retry(self):
+        config = self.make_config(acceleration="cpu")
+        manager = self.make_manager(config)
+        with mock.patch.dict(os.environ, {"FAKE_FFMPEG_STATE": str(self.state_file), "FAKE_FFMPEG_FAILS": "10"}):
+            result = manager.add_jobs([str(self.source)], {"container": "mkv", "codec": "h264"})
+            self.assertTrue(result["success"], result)
+            job = self.wait_status({"failed"}, timeout=20)
+        self.assertEqual(job["status"], "failed")
+        self.assertIn("fake", job["error"])
+        job_id = job["id"]
+        with mock.patch.dict(os.environ, {"FAKE_FFMPEG_STATE": str(self.state_file), "FAKE_FFMPEG_FAILS": "0"}):
+            retry = manager.retry(job_id)
+            self.assertTrue(retry["success"], retry)
+            job = self.wait_status({"completed", "failed"}, timeout=20)
+        self.assertEqual(job["status"], "completed")
+        self.assertEqual(job["error"], "")
+        self.assertTrue(manager.remove(job_id)["success"])
+        self.assertEqual(manager.snapshot()["jobs"], [])
+
+    def test_cancel_running_job(self):
+        config = self.make_config(acceleration="cpu")
+        manager = self.make_manager(config)
+        with mock.patch.dict(os.environ, {"FAKE_FFMPEG_SLEEP": "20"}):
+            result = manager.add_jobs([str(self.source)], {"container": "mkv", "codec": "h264"})
+            self.assertTrue(result["success"], result)
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                snapshot = manager.snapshot()
+                if snapshot["jobs"] and snapshot["jobs"][0]["status"] == "running":
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("任务没有进入 running 状态")
+            job_id = snapshot["jobs"][0]["id"]
+            cancel = manager.cancel(job_id)
+            self.assertTrue(cancel["success"], cancel)
+            job = self.wait_status({"cancelled"}, timeout=10)
+        self.assertEqual(job["status"], "cancelled")
+        self.assertEqual(list(self.output.glob("*.part")), [])
+
+    def test_add_validation(self):
+        config = self.make_config(acceleration="auto")
+        manager = self.make_manager(config, fake_caps(nvenc=False))
+        self.assertFalse(manager.add_jobs([], None)["success"])
+        # 路径不在允许根目录
+        outside = pathlib.Path("/tmp/outside-vt-test.mkv")
+        outside.write_bytes(b"x")
+        try:
+            result = manager.add_jobs([str(outside)], None)
+            self.assertFalse(result["success"])
+            self.assertTrue(result["skipped"])
+        finally:
+            outside.unlink(missing_ok=True)
+        # 非视频后缀
+        text = self.root / "a.txt"
+        text.write_text("x")
+        result = manager.add_jobs([str(text)], None)
+        self.assertFalse(result["success"])
+        self.assertTrue(any("视频" in item["message"] for item in result["skipped"]))
+        # 强制 NVENC + 显卡不支持 AV1
+        result = manager.add_jobs([str(self.source)], {"codec": "av1", "acceleration": "nvenc"})
+        self.assertFalse(result["success"])
+        self.assertTrue(any("AV1" in item["message"] for item in result["skipped"]))
+
+    def test_remove_source_after_success(self):
+        config = self.make_config(acceleration="cpu")
+        manager = self.make_manager(config)
+        result = manager.add_jobs(
+            [str(self.source)],
+            {"container": "mkv", "codec": "h264", "remove_source": True},
+        )
+        self.assertTrue(result["success"], result)
+        job = self.wait_status({"completed", "failed", "cancelled"})
+        self.assertEqual(job["status"], "completed")
+        self.assertTrue(job["source_removed"])
+        self.assertFalse(self.source.exists())
+        self.assertTrue((self.output / "source.transcoded.mkv").is_file())
+
+    def test_failure_keeps_source(self):
+        config = self.make_config(acceleration="cpu")
+        manager = self.make_manager(config)
+        with mock.patch.dict(os.environ, {"FAKE_FFMPEG_STATE": str(self.state_file), "FAKE_FFMPEG_FAILS": "10"}):
+            result = manager.add_jobs(
+                [str(self.source)],
+                {"container": "mkv", "codec": "h264", "remove_source": True},
+            )
+            self.assertTrue(result["success"], result)
+            job = self.wait_status({"failed"}, timeout=20)
+        self.assertFalse(job["source_removed"])
+        self.assertTrue(self.source.exists())
+
+    def test_clear_finished(self):
+        config = self.make_config(acceleration="cpu")
+        manager = self.make_manager(config)
+        result = manager.add_jobs([str(self.source)], {"container": "mkv", "codec": "h264"})
+        self.assertTrue(result["success"], result)
+        self.wait_status({"completed"})
+        cleared = manager.clear_finished()
+        self.assertTrue(cleared["success"])
+        self.assertEqual(cleared["removed"], 1)
+        self.assertEqual(manager.snapshot()["jobs"], [])
+
+    def test_persisted_running_job_marked_failed(self):
+        config = self.make_config(acceleration="cpu")
+        persisted = [
+            {
+                "id": "old",
+                "source": str(self.source),
+                "dest": str(self.output / "old.mkv"),
+                "status": "running",
+                "progress": 50,
+                "created_at": 1,
+                "options": {},
+            }
+        ]
+        manager = TranscodeManager(
+            config_getter=lambda: config,
+            load_jobs=lambda: persisted,
+            save_jobs=lambda jobs: None,
+            probe_func=lambda ffprobe, path: (fake_media(path), ""),
+            caps_func=lambda ffmpeg, ffprobe, force=False, log=None: fake_caps(),
+        )
+        self.manager = manager
+        snapshot = manager.snapshot()
+        self.assertEqual(snapshot["jobs"][0]["status"], "failed")
+        self.assertIn("中断", snapshot["jobs"][0]["error"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,320 @@
+# 视频转码（VideoTranscoder）
+
+把指定视频转码/压缩到目标容器、编码、分辨率、帧率与质量。优先使用 NVIDIA
+NVENC/NVDEC，显卡不支持的编码自动回退 CPU，并在管理页展示实际检测结果与回退原因。
+
+插件适配 MoviePilot V2（Vue 联邦渲染），在插件管理页中完成文件选择、参数设置、
+队列进度、取消/重试与硬件能力检测。
+
+## 功能
+
+- **目标参数**：容器（MKV/MP4）、视频编码（H.264 / H.265 / AV1 / VP9）、
+  CRF/CQ 或平均码率、速度预设、分辨率（含自定义宽度）、帧率（含 23.976/29.97/
+  自定义分数）、音频编码/码率/音轨、字幕复制或移除、8/10-bit、HDR 保留或转 SDR。
+- **NVIDIA 硬件加速**：
+  - NVENC 硬件编码（H.264/H.265/AV1，按显卡实际支持情况）；
+  - NVDEC 硬件解码（`-hwaccel cuda`，解码失败自动回退 CPU 解码）；
+  - `auto` 模式下 NVENC 失败自动回退 CPU 软编码，任务记录中保留每次尝试与原因。
+- **按文件选择**：复用 MoviePilot 文件管理器选择视频文件，支持一次添加多个文件。
+- **安全默认值**：不覆盖源文件；输出到源目录/指定目录，文件名带 `.transcoded`
+  后缀；输出文件通过 ffprobe 校验后才允许删除源文件。
+- **任务队列**：后台线程执行，实时进度/速度/fps/ETA，支持取消、重试、清理历史；
+  任务记录持久化，插件重启后可重试。
+- **能力检测**：检测 ffmpeg/ffprobe 版本、GPU、NVENC 编码器与真实 10-bit 支持；
+  不只读取 `ffmpeg -encoders`（它只代表编译时支持，不代表显卡支持）。
+
+## 环境要求
+
+- MoviePilot `>= 2.10.0`（Vue 联邦渲染）。
+- 容器内可执行的 `ffmpeg`/`ffprobe`（默认取 `PATH`）。
+- 使用 GPU 时额外需要：
+  - 宿主机 NVIDIA 驱动 + NVIDIA Container Toolkit；
+  - 容器已透传 GPU（`--gpus all` 或 compose `gpus: all`）；
+  - 容器内 ffmpeg 编译了 NVENC/NVDEC（MoviePilot 官方镜像自带的静态 ffmpeg
+    **不包含** NVENC，需要自行安装或挂载）。
+
+## 安装
+
+在 MoviePilot 插件市场添加本仓库：
+
+```text
+https://github.com/TimoYoung/MoviePilot-Plugins
+```
+
+安装「视频转码（VideoTranscoder）」后，在插件配置页保存并启用。
+
+> 本仓库是 MoviePilot V2 插件市场结构：插件源码位于
+> `plugins.v2/videotranscoder/`，市场元数据位于根目录 `package.v2.json`。
+
+## 使用
+
+1. **配置页**设置默认参数、ffmpeg/ffprobe 路径、允许的根目录、输出目录与安全开关。
+2. **管理页**：
+   - 点击「选择视频」从 MoviePilot 文件管理器选择文件（或直接输入绝对路径）；
+   - 点击「解析信息 / 预览方案」查看源信息与预计编码方案；
+   - 按需调整输出参数（可覆盖插件默认值），点击「加入转码队列」；
+   - 在任务队列表格查看进度、速度、编码器与警告，可取消/重试/移除。
+3. 任务完成后，输出文件默认写在源文件同目录（`xxx.transcoded.mkv`），也可在高级选项
+   中指定输出目录。
+
+## 硬件加速说明
+
+### 决策顺序
+
+1. 根据目标编码选择编码器：H.264/HEVC/AV1 优先 NVENC；VP9 没有 NVENC，始终 CPU。
+2. 按源位深决定目标位深：源为 10-bit 且目标为 HEVC/AV1 时，`auto` 位深会保留 10-bit；
+   若显卡不支持该编码的 10-bit NVENC，`auto` 会回退 CPU 以保留位深。
+3. `auto` 模式下若 NVENC 不可用（ffmpeg 未编译、GPU 未透传、显卡不支持）则使用
+   `libx264`/`libx265`/`libsvtav1`/`libvpx-vp9`。
+4. 运行期依次尝试：首选方案（可能含 NVDEC）→ 关闭 NVDEC 重试 → 回退 CPU 编码
+   （仅 `auto`）。每次失败的原因都会写入任务警告。
+
+### GTX 1080 Ti / Pascal 能力（本机）
+
+| 能力 | 支持情况 |
+| --- | --- |
+| H.264 NVENC | ✅ 8-bit |
+| HEVC NVENC | ✅ 8-bit / 10-bit（Main10） |
+| AV1 NVENC | ❌（需 Ada/RTX 40 系或更新） |
+| VP9 NVENC | ❌（NVIDIA 从未提供 VP9 编码器） |
+| NVDEC | ✅ H.264、HEVC 8/10/12-bit、VP9 |
+| AV1 解码 | ❌（需 Ampere/RTX 30 系或更新） |
+| H.264 10-bit | ❌（NVIDIA 仅 Blackwell 起支持 H.264 High10 编码） |
+
+因此：
+
+- **H.264 / HEVC 8-bit / HEVC 10-bit 可以用 GPU**；
+- **AV1、VP9 目标编码只能用 CPU**；
+- **AV1 源视频**在 Pascal 上只能 CPU 解码，但之后仍可用 NVENC 编码；
+- **HDR 保留**建议选 HEVC 10-bit（GPU 可用）；**HDR→SDR** 的色调映射在 CPU 上执行，
+  之后仍可用 NVENC 编码；
+- **H.264 目标**始终为 8-bit；HDR 内容会丢失 HDR 信息。
+
+> 插件使用极小的真实测试编码探测能力，因此不同驱动/显卡的结果以管理页显示为准；
+> 上表仅用于解释常见限制。
+
+### 代际速查
+
+| 架构 | HEVC 8/10-bit 编码 | AV1 编码 | AV1 解码 | VP9 编码 |
+| --- | --- | --- | --- | --- |
+| Pascal（GTX 10 系） | ✅ / ✅ | ❌ | ❌ | ❌ |
+| Turing（RTX 20 / GTX 16） | ✅ / ✅ | ❌ | ❌ | ❌ |
+| Ampere（RTX 30 / A 系） | ✅ / ✅ | ❌ | ✅ | ❌ |
+| Ada（RTX 40 / L40） | ✅ / ✅ | ✅ | ✅ | ❌ |
+
+## 在当前 MoviePilot 容器启用 NVENC
+
+当前环境的情况（2026-11 检查）：
+
+- MoviePilot 容器（`jxxghp/moviepilot-v2:2.15.6`）**没有透传 GPU**，容器里也没有
+  `/dev/nvidia*`；
+- 容器自带 `/usr/local/bin/ffmpeg 8.1.1` 是 `mwader/static-ffmpeg` 静态构建，
+  **不包含 NVENC/CUDA**；
+- 宿主机已安装 NVIDIA Container Toolkit，GPU 为 GTX 1080 Ti，驱动 550.163.01。
+
+所以目前插件会显示「GPU 不可见 / 无 NVENC」，自动使用 CPU。要启用 GPU：
+
+### 1. 给容器透传 GPU
+
+`docker-compose.yml`（Compose ≥ 2.30 推荐写法）：
+
+```yaml
+services:
+  moviepilot:
+    image: jxxghp/moviepilot-v2:2.15.6
+    gpus: all
+    environment:
+      - NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
+```
+
+旧版 Compose 用：
+
+```yaml
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+```
+
+`NVIDIA_DRIVER_CAPABILITIES` 里的 `video` 很关键；缺少时 `nvidia-smi` 可用，但
+ffmpeg 会报 `Cannot load libnvidia-encode.so.1`。`runtime: nvidia` 不需要。
+修改 compose 后执行 `docker compose up -d moviepilot` 让容器带上 GPU；容器重建后
+再安装下面的 ffmpeg（否则 apt 安装会随重建丢失）。
+
+### 2. 使用带 NVENC 的 ffmpeg
+
+驱动 550 对应 NVENC API 12.2，推荐 **jellyfin-ffmpeg8 8.1.3（bookworm）**；不要使用
+BtbN 的 8.x/9.x 静态构建，它们按 NVENC 13.x 编译，需要驱动 570+/610+，会报
+`Driver does not support the required nvenc API version`。
+
+最省事的方式是使用其 **portable 静态构建**（`ffmpeg`、`ffprobe` 两个独立二进制，
+不依赖容器内 libav/glibc），放到宿主机持久目录并只读挂载：
+
+```bash
+mkdir -p /bunker/dockers/storage/moviepilot-v2/jellyfin-ffmpeg
+curl -fL -o /tmp/jellyfin-ffmpeg.tar.xz \
+  https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v8.1.3-2/jellyfin-ffmpeg_8.1.3-2_portable_linux64-gpl.tar.xz
+tar -xJf /tmp/jellyfin-ffmpeg.tar.xz -C /bunker/dockers/storage/moviepilot-v2/jellyfin-ffmpeg
+chmod 755 /bunker/dockers/storage/moviepilot-v2/jellyfin-ffmpeg/ffmpeg \
+           /bunker/dockers/storage/moviepilot-v2/jellyfin-ffmpeg/ffprobe
+# compose 增加：
+#   - /bunker/dockers/storage/moviepilot-v2/jellyfin-ffmpeg:/usr/lib/jellyfin-ffmpeg:ro
+```
+
+然后在插件配置中填写 `/usr/lib/jellyfin-ffmpeg/ffmpeg` 与
+`/usr/lib/jellyfin-ffmpeg/ffprobe`。静态二进制不需要 `LD_LIBRARY_PATH`。
+
+也可以使用下面的 `.deb` 安装方式（apt 会安装依赖，并在容器系统目录中安装）。
+
+在容器内安装：
+
+```bash
+docker exec -u 0 -it moviepilot bash -lc '
+  cd /tmp &&
+  curl -fLO https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v8.1.3-2/jellyfin-ffmpeg8_8.1.3-2-bookworm_amd64.deb &&
+  apt-get update &&
+  apt-get install -y ./jellyfin-ffmpeg8_8.1.3-2-bookworm_amd64.deb'
+```
+
+然后在插件配置中填写：
+
+```text
+ffmpeg 路径：/usr/lib/jellyfin-ffmpeg/ffmpeg
+ffprobe 路径：/usr/lib/jellyfin-ffmpeg/ffprobe
+```
+
+该包的二进制 RPATH 指向 `/usr/lib/jellyfin-ffmpeg/lib`，不需要额外设置
+`LD_LIBRARY_PATH`。也可以把 `/usr/local/bin/ffmpeg`、`ffprobe` 软链到这两个路径，
+让其他插件也用上 NVENC。
+
+如果使用便携版并解压到其他目录，二进制可能找不到同目录的 `libav*`；此时可以写一个
+包装脚本并把它填到插件的 ffmpeg 路径：
+
+```sh
+#!/bin/sh
+export LD_LIBRARY_PATH=/opt/jellyfin-ffmpeg/lib
+exec /opt/jellyfin-ffmpeg/ffmpeg "$@"
+```
+
+### 3. 验证
+
+```bash
+docker exec moviepilot nvidia-smi
+docker exec moviepilot /usr/lib/jellyfin-ffmpeg/ffmpeg -hide_banner -hwaccels | grep cuda
+docker exec moviepilot /usr/lib/jellyfin-ffmpeg/ffmpeg -hide_banner -encoders | grep nvenc
+```
+
+然后在插件管理页点「重新检测」，应看到 GPU 名称与 H.264/HEVC NVENC 可用。
+
+> **持久化**：`apt-get install` 写入容器可写层，`docker compose up --force-recreate`
+> 或镜像升级后会丢失。长期方案是构建派生镜像，或把整个
+> `/usr/lib/jellyfin-ffmpeg/` 目录挂载进容器；不要只挂载单个二进制（它依赖同目录
+> `lib/`）。MoviePilot 自带 ffmpeg 不会在启动时自动下载。
+
+### 并发
+
+GeForce 显卡的 NVENC 并发会话数由驱动限制（驱动 550 大约 8 路，实际以测试为准），
+而且每路转码本身会占满一个会话；插件默认「同时转码任务数」为 1，建议保持 1–2。
+
+## 参数说明
+
+| 参数 | 说明 |
+| --- | --- |
+| 加速策略 | `auto` 优先 GPU 并自动回退；`nvenc` 强制 GPU（失败报错）；`cpu` 仅 CPU |
+| 硬件解码 | `auto` 时 ffmpeg 支持 CUDA 就用 `-hwaccel cuda`；NVDEC 不支持源编码时 ffmpeg 会自动软解 |
+| 容器 | MKV 兼容性最好；MP4 对播放器更友好 |
+| 视频编码 | H.264 / H.265 / AV1 / VP9；VP9 仅 MKV |
+| 质量模式 | CRF/CQ：x264/x265 0–51，AV1/VP9 0–63，值越小质量越高；码率：kbps |
+| 速度预设 | 很快/快/中等/慢/很慢，分别映射到 CPU preset、SVT-AV1 preset、NVENC p2–p7 |
+| 分辨率 | 保持/2160p/1440p/1080p/720p/480p/自定义宽度；等比缩放、不放大、自动偶数 |
+| 帧率 | 保持/60/59.94/50/30/29.97/25/24/23.976/自定义分数 |
+| 位深 | 自动保持源位深；HEVC/AV1 支持 10-bit；H.264/VP9 固定 8-bit |
+| HDR | 保留（10-bit HEVC/AV1）或 HDR→SDR（CPU zscale/tonemap，较慢） |
+| 音频 | 复制/AAC/AC3/EAC3/Opus/FLAC；MP4 遇到 DTS/TrueHD 等不兼容音频时自动转 AAC |
+| 字幕 | 复制/移除；MP4 会把文本字幕转 `mov_text`，位图字幕（PGS 等）会跳过 |
+| 输出位置 | 源文件同目录 / 指定目录；指定目录必须在“允许的根目录”内 |
+| 文件名后缀 | 默认 `.transcoded`；同目录输出时不允许为空 |
+| 覆盖同名输出 | 默认关闭；关闭时自动追加 ` (2)` 等序号 |
+| 成功后删除源文件 | 默认关闭；输出通过 ffprobe 校验后才删除 |
+
+### 容器/流兼容性
+
+- **MKV**：H.264/HEVC/AV1/VP9 均可；复制字幕（含 PGS）与字体附件。
+- **MP4**：H.264/HEVC/AV1；文本字幕转 `mov_text`，位图字幕跳过；音频复制仅限
+  AAC/AC3/EAC3/MP3/ALAC，其他自动转 AAC；启用 `+faststart`。
+- **HDR**：保留 HDR 需要 10-bit HEVC/AV1；H.264 会丢失 HDR。Dolby Vision 动态元数据
+  无法通过普通重编码保留。
+- **旋转**：自动应用旋转并清除旋转标记。
+
+## 输出与安全
+
+- 默认**不覆盖源文件**：输出文件名 = 源文件名 + 后缀 + 目标容器后缀；重名自动加序号。
+- **允许的根目录**（默认 `/medias`）是安全阀：源文件、输出目录都必须位于其中。
+  本机 MoviePilot 把 `/tank/medias` 映射为 `/medias`，因此管理页中应使用
+  `/medias/...` 路径。
+- 输出先写入同目录临时文件，ffmpeg 成功且 ffprobe 能读到视频流后才原子替换为目标文件。
+- 只有勾选「成功后删除源文件」才会删除原片；删除动作在输出校验之后执行。
+- 任务记录最多保留「保留历史任务数」条，可在管理页手动清理。
+
+## 插件 API
+
+注册在 `/api/v1/plugin/VideoTranscoder/...`，认证方式 `bear`：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/capabilities` | ffmpeg/GPU/NVENC 能力（缓存 10 分钟） |
+| POST | `/capabilities/refresh` | 强制重新检测 |
+| POST | `/probe` | `{paths, options}`，读取视频信息并预览方案 |
+| GET | `/jobs` | 任务列表、进度与统计 |
+| POST | `/jobs/add` | `{paths, options}`，加入队列 |
+| POST | `/job/cancel` | `{job_id}` |
+| POST | `/job/retry` | `{job_id}` |
+| POST | `/job/remove` | `{job_id}`（不删除文件） |
+| POST | `/jobs/clear` | 清理已结束记录 |
+
+## 故障排查
+
+| 现象 | 处理 |
+| --- | --- |
+| 管理页显示「未检测到容器内可见的 NVIDIA GPU」 | 给容器加 `gpus: all` + `NVIDIA_DRIVER_CAPABILITIES=compute,video,utility` |
+| `当前 ffmpeg 构建未包含 h264_nvenc/hevc_nvenc` | 容器内 ffmpeg 没有 NVENC，安装 jellyfin-ffmpeg8 并在插件里配置路径 |
+| `Cannot load libnvidia-encode.so.1` | 缺少 `NVIDIA_DRIVER_CAPABILITIES` 中的 `video`，或 GPU 未透传 |
+| `Driver does not support the required nvenc API version` | ffmpeg 与驱动不匹配；驱动 550 用 jellyfin-ffmpeg8，不用 BtbN 8.x |
+| `No capable devices found`（AV1） | 显卡（Pascal/Turing/Ampere）不支持 AV1 编码；用 HEVC/H.264 或 CPU |
+| `10 bit encode not supported` | H.264 不支持 10-bit；改 HEVC 或选择 8-bit |
+| 任务一直等待 | 检查插件是否启用、并发数、源文件是否还在允许根目录内 |
+| 转码失败但源文件正常 | 查看任务警告/尝试历史；`auto` 会尝试 2–3 个方案，全部失败才标记失败 |
+| 完成后磁盘空间不足 | 输出前会检查至少 512 MB 可用空间；大文件请预留足够空间 |
+
+> 注意：`ffmpeg -encoders` 列出 NVENC 编码器只代表**编译时**支持，不代表显卡支持；
+> 插件用真实测试编码决定是否启用 NVENC，因此首次能力检测可能需要 1–3 秒。
+
+## 开发与测试
+
+```bash
+# 后端单元测试（标准库 unittest，不需要 MoviePilot/GPU）
+python3 plugins.v2/videotranscoder/tests/test_config.py
+python3 plugins.v2/videotranscoder/tests/test_media.py
+python3 plugins.v2/videotranscoder/tests/test_hardware.py
+python3 plugins.v2/videotranscoder/tests/test_plan.py
+python3 plugins.v2/videotranscoder/tests/test_transcoder.py
+python3 plugins.v2/videotranscoder/tests/test_plugin.py
+
+# 前端构建与组件测试
+cd plugins.v2/videotranscoder
+npm install
+npm run build
+npm test
+```
+
+测试使用假 ffmpeg 脚本模拟 `-progress` 输出与失败重试，不依赖 GPU；`test_plugin.py`
+通过 `app.*` 桩模块验证插件装载、表单与 API。
+
+## 更新日志
+
+- **v1.0.0**：首个版本。按文件转码/压缩（容器、编码、质量、分辨率、帧率、音频、
+  字幕、HDR）；NVENC/NVDEC 自动加速与 CPU 回退；能力真实探测；后台队列、进度、
+  取消/重试、通知与持久化；Vue 管理页与配置文件选择。

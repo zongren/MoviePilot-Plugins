@@ -1,0 +1,16 @@
+
+.vt-config[data-v-fef9f9cb] {
+  background: rgb(var(--v-theme-background));
+}
+.vt-config-shell[data-v-fef9f9cb] {
+  padding: 18px;
+}
+.vt-config-footer[data-v-fef9f9cb] {
+  align-items: center;
+  border-top: 1px solid rgba(var(--v-theme-on-surface), 0.12);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 16px;
+  padding-top: 16px;
+}

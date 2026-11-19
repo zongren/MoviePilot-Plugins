@@ -1,0 +1,297 @@
+"""VideoTranscoder 配置、路径安全与输出命名测试（纯标准库）。
+
+运行：``python3 plugins.v2/videotranscoder/tests/test_config.py``
+"""
+
+from __future__ import annotations
+
+import pathlib
+import sys
+import tempfile
+import unittest
+from fractions import Fraction
+
+PLUGIN_ROOT = pathlib.Path(__file__).resolve().parents[1]
+if str(PLUGIN_ROOT) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT))
+
+from config import (  # noqa: E402
+    JobOptions,
+    PluginConfig,
+    build_output_path,
+    filter_expression_fps,
+    is_video_file,
+    normalize_path_list,
+    parse_fps,
+    path_within_roots,
+    sanitize_suffix,
+    validate_source_path,
+)
+
+
+class PluginConfigTest(unittest.TestCase):
+    def test_defaults_are_safe(self):
+        config = PluginConfig.from_dict({})
+        self.assertFalse(config.enabled)
+        self.assertTrue(config.notify)
+        self.assertEqual(config.acceleration, "auto")
+        self.assertEqual(config.hw_decode, "auto")
+        self.assertEqual(config.default_codec, "hevc")
+        self.assertEqual(config.allowed_roots, ["/medias"])
+        self.assertFalse(config.remove_source)
+        self.assertFalse(config.overwrite_existing)
+        self.assertEqual(config.effective_concurrency, 1)
+        self.assertEqual(config.effective_ffmpeg, "ffmpeg")
+
+    def test_string_values_are_coerced(self):
+        config = PluginConfig.from_dict(
+            {
+                "enabled": "True",
+                "notify": "0",
+                "concurrency": "3",
+                "ffmpeg_path": "/opt/ffmpeg",
+                "acceleration": "NVENC",
+                "removed": "x",
+                "default_codec": "AV1",
+                "default_quality": "30",
+                "allowed_roots": "/medias, /tank/video\n/nas/media",
+                "remove_source": "yes",
+                "keep_history": "10",
+            }
+        )
+        self.assertTrue(config.enabled)
+        self.assertFalse(config.notify)
+        self.assertEqual(config.concurrency, 3)
+        self.assertEqual(config.effective_ffmpeg, "/opt/ffmpeg")
+        self.assertEqual(config.acceleration, "nvenc")
+        self.assertEqual(config.default_codec, "av1")
+        self.assertEqual(config.default_quality, 30)
+        self.assertEqual(config.allowed_roots, ["/medias", "/tank/video", "/nas/media"])
+        self.assertTrue(config.remove_source)
+        self.assertEqual(config.keep_history, 10)
+
+    def test_concurrency_and_defaults_are_clamped(self):
+        config = PluginConfig.from_dict(
+            {
+                "concurrency": 99,
+                "keep_history": 1,
+                "default_quality": 999,
+                "default_audio_bitrate": 9999,
+            }
+        )
+        self.assertEqual(config.effective_concurrency, 4)
+        self.assertEqual(config.keep_history, 10)
+        options = config.default_options()
+        self.assertEqual(options.quality, 23)  # 超出 HEVC CRF 范围后恢复默认
+        self.assertEqual(options.audio_bitrate, 640)
+
+    def test_default_options_merge(self):
+        config = PluginConfig.from_dict(
+            {
+                "default_container": "mp4",
+                "default_codec": "h264",
+                "default_resolution": "1080p",
+                "default_fps": "30",
+                "acceleration": "cpu",
+                "output_mode": "directory",
+                "output_dir": "/medias/out",
+                "filename_suffix": ".small",
+            }
+        )
+        options = config.default_options()
+        self.assertEqual(options.container, "mp4")
+        self.assertEqual(options.codec, "h264")
+        self.assertEqual(options.resolution, "1080p")
+        self.assertEqual(options.fps, "30")
+        self.assertEqual(options.acceleration, "cpu")
+        self.assertEqual(options.output_mode, "directory")
+        self.assertEqual(options.output_dir, "/medias/out")
+        self.assertEqual(options.filename_suffix, ".small")
+
+
+class JobOptionsTest(unittest.TestCase):
+    def test_normalization(self):
+        options = JobOptions.from_dict(
+            {
+                "container": "MP4",
+                "codec": "HEVC",
+                "quality_mode": "bitrate",
+                "quality": 3500,
+                "preset": "slow",
+                "resolution": "custom",
+                "custom_width": 1279,
+                "fps": "custom",
+                "fps_custom": "24000/1001",
+                "audio_codec": "copy",
+                "audio_streams": "first",
+                "subtitle_mode": "drop",
+                "pixel_format": "10bit",
+                "hdr": "keep",
+                "acceleration": "auto",
+                "hw_decode": "cpu",
+                "output_mode": "directory",
+                "output_dir": "/medias/out",
+                "filename_suffix": "/bad\\name",
+            }
+        )
+        self.assertEqual(options.container, "mp4")
+        self.assertEqual(options.codec, "hevc")
+        self.assertEqual(options.quality_mode, "bitrate")
+        self.assertEqual(options.quality, 3500)
+        self.assertEqual(options.custom_width, 1278)  # 强制偶数
+        self.assertEqual(options.fps, "custom")
+        self.assertEqual(options.target_fps, Fraction(24000, 1001))
+        self.assertEqual(options.filename_suffix, "badname")
+        self.assertEqual(options.audio_streams, "first")
+        self.assertEqual(options.validate(), [])
+
+    def test_quality_clamped_by_codec(self):
+        options = JobOptions.from_dict({"codec": "av1", "quality_mode": "crf", "quality": 60})
+        self.assertEqual(options.quality, 60)
+        options = JobOptions.from_dict({"codec": "h264", "quality_mode": "crf", "quality": 60})
+        self.assertEqual(options.quality, 21)  # h264 上限 51，恢复默认
+        options = JobOptions.from_dict({"codec": "hevc", "quality_mode": "crf", "quality": "-5"})
+        self.assertEqual(options.quality, 23)
+
+    def test_custom_fps_aliases(self):
+        options = JobOptions.from_dict({"fps": "23.976"})
+        self.assertEqual(options.fps, "23.976")
+        self.assertEqual(options.target_fps, Fraction(24000, 1001))
+        self.assertEqual(options.frame_rate_filter, "24000/1001")
+        options = JobOptions.from_dict({"fps": "24000/1001"})
+        self.assertEqual(options.fps, "custom")
+        self.assertEqual(options.fps_custom, "24000/1001")
+        self.assertEqual(filter_expression_fps(options.fps_custom), "24000/1001")
+        self.assertEqual(parse_fps("30000/1001"), Fraction(30000, 1001))
+        self.assertIsNone(parse_fps("bad"))
+        self.assertIsNone(parse_fps("0"))
+
+    def test_validation(self):
+        self.assertTrue(JobOptions.from_dict({"container": "mp4", "codec": "vp9"}).validate())
+        self.assertTrue(JobOptions.from_dict({"container": "mp4", "audio_codec": "flac"}).validate())
+        self.assertTrue(
+            JobOptions.from_dict(
+                {"output_mode": "directory", "output_dir": "relative/path"}
+            ).validate()
+        )
+        self.assertTrue(
+            JobOptions.from_dict({"output_mode": "directory", "output_dir": ""}).validate()
+        )
+        self.assertTrue(JobOptions.from_dict({"resolution": "custom", "custom_width": 10}).validate())
+        self.assertTrue(JobOptions.from_dict({"fps": "custom", "fps_custom": "abc"}).validate())
+        self.assertTrue(JobOptions.from_dict({"filename_suffix": "", "output_mode": "sibling"}).validate())
+        self.assertFalse(
+            JobOptions.from_dict(
+                {"filename_suffix": "", "output_mode": "directory", "output_dir": "/medias/out"}
+            ).validate()
+        )
+
+
+class PathSafetyTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="videotranscoder-config-")
+        self.root = pathlib.Path(self.temp.name)
+        self.media = self.root / "media"
+        self.media.mkdir()
+        self.video = self.media / "movie (2024).mkv"
+        self.video.write_bytes(b"not really a video")
+        self.other = self.root / "other"
+        self.other.mkdir()
+        self.other_video = self.other / "movie.mp4"
+        self.other_video.write_bytes(b"x")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_is_video_file(self):
+        self.assertTrue(is_video_file("a.MKV"))
+        self.assertTrue(is_video_file("a.mp4"))
+        self.assertFalse(is_video_file("a.txt"))
+        self.assertFalse(is_video_file("no-extension"))
+
+    def test_path_within_roots_respects_segment_boundaries(self):
+        self.assertTrue(path_within_roots("/media/movie.mkv", ["/media"]))
+        self.assertTrue(path_within_roots("/media", ["/media"]))
+        self.assertFalse(path_within_roots("/media2/movie.mkv", ["/media"]))
+        self.assertFalse(path_within_roots("/other/movie.mkv", ["/media", "/nas"]))
+
+    def test_validate_source_path(self):
+        self.assertIsNone(validate_source_path(str(self.video), [str(self.media)]))
+        self.assertIn("不在允许的根目录", validate_source_path(str(self.video), [str(self.other)]))
+        self.assertIn("不是常见的视频文件", validate_source_path(str(self.media / "a.txt"), [str(self.media)]))
+        self.assertIn("文件不存在", validate_source_path(str(self.media / "missing.mkv"), [str(self.media)]))
+        self.assertIn("绝对路径", validate_source_path("relative.mkv", [str(self.media)]))
+        (self.media / "a.txt").write_text("x")
+        self.assertIn("不是常见的视频文件", validate_source_path(str(self.media / "a.txt"), [str(self.media)]))
+
+    def test_build_output_path_sibling_and_unique(self):
+        config = PluginConfig.from_dict({"allowed_roots": [str(self.media)]})
+        options = JobOptions.from_dict({"container": "mkv"})
+        dest, error = build_output_path(str(self.video), options, config)
+        self.assertIsNone(error)
+        self.assertEqual(dest.name, "movie (2024).transcoded.mkv")
+        # 已存在同名文件时自动追加序号
+        dest.write_text("existing")
+        dest2, error2 = build_output_path(str(self.video), options, config)
+        self.assertIsNone(error2)
+        self.assertEqual(dest2.name, "movie (2024).transcoded (2).mkv")
+        self.assertEqual(dest2.parent, self.media)
+
+    def test_build_output_path_overwrite(self):
+        config = PluginConfig.from_dict({"allowed_roots": [str(self.media)]})
+        options = JobOptions.from_dict({"container": "mkv", "overwrite_existing": True})
+        dest, _ = build_output_path(str(self.video), options, config)
+        dest.write_text("existing")
+        dest2, error = build_output_path(str(self.video), options, config)
+        self.assertIsNone(error)
+        self.assertEqual(dest2, dest)
+
+    def test_build_output_path_directory_and_same_source(self):
+        output = self.root / "out"
+        config = PluginConfig.from_dict({"allowed_roots": [str(self.root)]})
+        options = JobOptions.from_dict(
+            {"container": "mp4", "output_mode": "directory", "output_dir": str(output), "filename_suffix": ""}
+        )
+        dest, error = build_output_path(str(self.video), options, config)
+        self.assertIsNone(error)
+        self.assertEqual(dest, output / "movie (2024).mp4")
+        # 同目录且后缀为空会与源文件相同
+        options = JobOptions.from_dict(
+            {"container": "mkv", "output_mode": "sibling", "filename_suffix": ""}
+        )
+        _, error = build_output_path(str(self.video), options, config)
+        self.assertIn("后缀", error)
+        # 目录模式但输出目录与源目录相同 + 空后缀
+        options = JobOptions.from_dict(
+            {
+                "container": "mkv",
+                "output_mode": "directory",
+                "output_dir": str(self.media),
+                "filename_suffix": "",
+            }
+        )
+        _, error = build_output_path(str(self.video), options, config)
+        self.assertIn("相同", error)
+
+    def test_build_output_path_outside_roots(self):
+        config = PluginConfig.from_dict({"allowed_roots": [str(self.media)]})
+        options = JobOptions.from_dict(
+            {"output_mode": "directory", "output_dir": str(self.other)}
+        )
+        _, error = build_output_path(str(self.video), options, config)
+        self.assertIn("不在允许的根目录", error)
+
+    def test_sanitize_suffix(self):
+        self.assertEqual(sanitize_suffix(" .small/../x "), ".small..x")
+        self.assertEqual(sanitize_suffix("\\bad\\"), "bad")
+
+    def test_normalize_path_list(self):
+        self.assertEqual(
+            normalize_path_list(' "/a.mkv" \n/b.mkv\n/a.mkv\n '),
+            ["/a.mkv", "/b.mkv"],
+        )
+        self.assertEqual(len(normalize_path_list([f"/{i}" for i in range(300)])), 200)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
