@@ -140,6 +140,29 @@ def _default_log() -> Any:
     return logging.getLogger("videotranscoder")
 
 
+def expected_frame_count(
+    media: MediaInfo, options: JobOptions
+) -> Tuple[int, float]:
+    """估算输出视频总帧数与帧率。
+
+    ffmpeg 的 ``-progress`` 在拷贝字幕/字体附件时不会正常报告 ``out_time``：
+    字幕流结束后 ``out_time`` 会停住，存在附件流时直接是 ``N/A``。此时用
+    ``frame``（已处理的视频帧数）按总帧数估算进度，因此需要先算出总帧数。
+    """
+    fps = 0.0
+    if media.video and media.video.fps:
+        fps = float(media.video.fps)
+    # 复制视频流时帧率保持不变；重新编码时以目标帧率为准
+    if options.video_mode != "copy" and options.fps != "keep":
+        target = options.target_fps
+        if target:
+            fps = float(target)
+    duration = float(media.duration or 0.0)
+    if duration <= 0 or fps <= 0:
+        return 0, 0.0
+    return int(round(duration * fps)), fps
+
+
 class TranscodeManager:
     """转码任务管理器。"""
 
@@ -770,6 +793,8 @@ class TranscodeManager:
         if errors:
             self._finalize(job, "failed", "；".join(errors))
             return
+        # ffmpeg 拷贝字幕/附件时 out_time 不可靠，预计算总帧数以便按帧估算进度
+        expected_frames, frame_fps = expected_frame_count(media_info, options)
         caps = self.capabilities()
         try:
             attempts = build_attempts(media_info, options, config, caps)
@@ -849,7 +874,12 @@ class TranscodeManager:
             )
             started = _now()
             ok, error, stats = self._run_ffmpeg(
-                command, job, media_info.duration, cancel_event
+                command,
+                job,
+                media_info.duration,
+                cancel_event,
+                expected_frames=expected_frames,
+                frame_fps=frame_fps,
             )
             elapsed = max(0.0, _now() - started)
             if cancel_event.is_set():
@@ -987,6 +1017,9 @@ class TranscodeManager:
         job: Dict[str, Any],
         duration: float,
         cancel_event: threading.Event,
+        *,
+        expected_frames: int = 0,
+        frame_fps: float = 0.0,
     ) -> Tuple[bool, str, Dict[str, Any]]:
         try:
             process = subprocess.Popen(
@@ -1027,7 +1060,14 @@ class TranscodeManager:
                     return False, "已取消", stats
                 line = process.stdout.readline() if process.stdout else ""
                 if line:
-                    self._handle_progress_line(job, line, duration, progress_state)
+                    self._handle_progress_line(
+                        job,
+                        line,
+                        duration,
+                        progress_state,
+                        expected_frames=expected_frames,
+                        frame_fps=frame_fps,
+                    )
                     last_output_at = _now()
                     if progress_state.get("progress") in {"continue", "end"}:
                         self._persist()
@@ -1080,6 +1120,9 @@ class TranscodeManager:
         line: str,
         duration: float,
         state: Dict[str, str],
+        *,
+        expected_frames: int = 0,
+        frame_fps: float = 0.0,
     ) -> None:
         text = (line or "").strip()
         if not text or "=" not in text:
@@ -1091,23 +1134,43 @@ class TranscodeManager:
         out_time = parse_out_time(state.get("out_time"))
         if out_time is None:
             out_time = parse_out_time(state.get("out_time_us") or state.get("out_time_ms"))
-        progress = 0.0
+        frame = parse_number(state.get("frame"))
+
+        # ffmpeg 在拷贝字幕/字体附件时 out_time 会停住或变成 N/A（字幕结束后
+        # 不再前移、附件流没有时间戳），此时改用已处理的视频帧数估算进度。
+        time_progress: Optional[float] = None
         if duration and duration > 0 and out_time is not None:
-            progress = max(0.0, min(99.9, out_time / duration * 100))
-        speed = parse_speed(state.get("speed"))
+            time_progress = out_time / duration * 100
+        frame_progress: Optional[float] = None
+        if expected_frames > 0 and frame is not None and frame > 0:
+            frame_progress = frame / expected_frames * 100
+        candidates = [item for item in (time_progress, frame_progress) if item is not None]
+        progress = max(0.0, min(99.9, max(candidates))) if candidates else 0.0
+
+        # 以帧数换算出的已处理时长通常比停住的 out_time 更接近真实进度
+        processed = out_time or 0.0
+        if frame_fps > 0 and frame is not None and frame > 0:
+            processed = max(processed, frame / frame_fps)
+        speed: Optional[float] = None
+        started_at = job.get("started_at")
+        if processed > 0 and started_at:
+            elapsed = _now() - float(started_at)
+            if elapsed > 0:
+                speed = processed / elapsed
+        if speed is None:
+            speed = parse_speed(state.get("speed"))
         fps = parse_number(state.get("fps"))
         bitrate = parse_number(state.get("bitrate"))
         eta = None
-        if speed and duration and out_time is not None and speed > 0:
-            remaining = max(0.0, duration - out_time)
-            eta = int(remaining / speed)
+        if speed and duration and duration > 0 and processed > 0 and speed > 0:
+            eta = int(max(0.0, duration - processed) / speed)
         with self._lock:
             job["progress"] = round(progress, 1)
             job["speed"] = speed
             job["fps"] = fps
             job["bitrate"] = bitrate
             job["eta_seconds"] = eta
-            job["out_time"] = round(out_time, 2) if out_time is not None else job.get("out_time")
+            job["out_time"] = round(processed, 2) if processed > 0 else job.get("out_time")
         self._persist()
 
     # ------------------------------------------------------------------

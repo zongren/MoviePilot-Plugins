@@ -21,11 +21,12 @@ PLUGIN_ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
-from config import PluginConfig  # noqa: E402
+from config import JobOptions, PluginConfig  # noqa: E402
 from hardware import Capabilities, EncoderSupport  # noqa: E402
 from media import AudioStream, MediaInfo, VideoStream  # noqa: E402
 from transcoder import (  # noqa: E402
     TranscodeManager,
+    expected_frame_count,
     parse_number,
     parse_out_time,
     parse_speed,
@@ -489,6 +490,78 @@ class ManagerTest(unittest.TestCase):
         job = self.wait_status({"completed", "failed", "cancelled"})
         self.assertEqual(job["status"], "completed")
         self.assertTrue((self.output / "source.transcoded.mkv").is_file())
+
+
+    def test_handle_progress_line_falls_back_to_frame(self):
+        manager = TranscodeManager(
+            config_getter=PluginConfig,
+            load_jobs=lambda: [],
+            save_jobs=lambda jobs: None,
+        )
+        job = {"id": "test", "progress": 0, "started_at": time.time() - 10}
+        state = {}
+        for line in (
+            "frame=250\n",
+            "fps=600.0\n",
+            "out_time=N/A\n",
+            "speed=N/A\n",
+            "progress=continue\n",
+        ):
+            manager._handle_progress_line(
+                job, line, 100, state, expected_frames=1000, frame_fps=10.0
+            )
+        self.assertEqual(job["progress"], 25.0)
+        self.assertEqual(job["out_time"], 25.0)
+        self.assertEqual(job["fps"], 600.0)
+        self.assertIsNotNone(job["speed"])
+        self.assertGreater(job["speed"], 2.0)
+        self.assertLess(job["speed"], 3.0)
+        self.assertIsNotNone(job["eta_seconds"])
+        self.assertGreater(job["eta_seconds"], 0)
+        manager.stop()
+
+    def test_handle_progress_line_frame_beats_stalled_out_time(self):
+        manager = TranscodeManager(
+            config_getter=PluginConfig,
+            load_jobs=lambda: [],
+            save_jobs=lambda jobs: None,
+        )
+        job = {"id": "test", "progress": 0, "started_at": time.time() - 20}
+        state = {}
+        for line in (
+            "frame=500\n",
+            "out_time=00:00:25.000000\n",
+            "speed=5.0x\n",
+            "progress=continue\n",
+        ):
+            manager._handle_progress_line(
+                job, line, 100, state, expected_frames=1000, frame_fps=10.0
+            )
+        # out_time 停在 25%，但帧数已到 50%，应以帧数为准
+        self.assertEqual(job["progress"], 50.0)
+        self.assertEqual(job["out_time"], 50.0)
+        manager.stop()
+
+    def test_expected_frame_count(self):
+        media = fake_media("/medias/test.mkv")
+        frames, fps = expected_frame_count(media, JobOptions.from_dict({}))
+        self.assertEqual(frames, 60)
+        self.assertEqual(fps, 30.0)
+
+        # 复制视频流时不使用“目标帧率”选项（该选项不会生效）
+        options = JobOptions.from_dict({"video_mode": "copy", "fps": "60"})
+        frames, fps = expected_frame_count(media, options)
+        self.assertEqual(frames, 60)
+        self.assertEqual(fps, 30.0)
+
+        # 重新编码且修改帧率时，按目标帧率估算输出帧数
+        options = JobOptions.from_dict({"fps": "60"})
+        frames, fps = expected_frame_count(media, options)
+        self.assertEqual(frames, 120)
+        self.assertEqual(fps, 60.0)
+
+        media.duration = 0
+        self.assertEqual(expected_frame_count(media, JobOptions.from_dict({})), (0, 0.0))
 
 
 if __name__ == "__main__":

@@ -36,7 +36,7 @@ class VideoTranscoder(_PluginBase):
     # 主题色（NVIDIA 绿）
     plugin_color = "#76B900"
     # 插件版本
-    plugin_version = "1.1.1"
+    plugin_version = "1.1.2"
     # 插件作者
     plugin_author = "zongren"
     # 作者主页
