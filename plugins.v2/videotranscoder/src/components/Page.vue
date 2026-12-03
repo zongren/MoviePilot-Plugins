@@ -44,6 +44,7 @@ const emit = defineEmits(['close', 'switch'])
 const INITIAL_OPTIONS = {
   container: 'mkv',
   codec: 'hevc',
+  video_mode: 'encode',
   quality_mode: 'crf',
   quality: 23,
   preset: 'medium',
@@ -140,6 +141,10 @@ const OUTPUT_MODE_OPTIONS = [
   { title: '源文件同目录', value: 'sibling' },
   { title: '指定目录', value: 'directory' },
 ]
+const VIDEO_MODE_OPTIONS = [
+  { title: '重新编码视频（默认）', value: 'encode' },
+  { title: '复制原视频流（不重新编码，可只转音频）', value: 'copy' },
+]
 
 const basePath = computed(() => `plugin/${props.pluginId}`)
 const options = reactive({ ...INITIAL_OPTIONS })
@@ -193,6 +198,7 @@ const pickerInitialPath = computed(() => {
 })
 
 const providerEnabled = computed(() => queue.enabled !== false)
+const copyVideo = computed(() => options.video_mode === 'copy')
 const canSubmit = computed(() => providerEnabled.value && paths.value.length > 0 && !submitting.value)
 const hasRunningJobs = computed(() => jobs.value.some(job => ['queued', 'running'].includes(job.status)))
 const selectedResolutionNeedsWidth = computed(() => options.resolution === 'custom')
@@ -254,6 +260,9 @@ const planBitDepthLabel = computed(() => {
 })
 
 const planHint = computed(() => {
+  if (copyVideo.value) {
+    return '将复制原视频流（不重新编码），只按当前参数处理音频/字幕并重新封装，适合只转码音频或更换容器'
+  }
   if (!capsLoaded.value) return '正在检测 ffmpeg 与 GPU 能力…'
   const codec = options.codec
   const cpuEncoder = asObject(cpuEncoders.value[codec]).encoder || 'CPU 编码器'
@@ -361,6 +370,9 @@ async function probePaths() {
     })
     if (!body || body.success === false) throw new Error(body?.message || '解析失败')
     probed.value = asArray(body.items)
+    if (body.truncated) {
+      notice.value = { type: 'warning', text: body.message || '视频文件过多，已截断' }
+    }
     if (!probed.value.length) {
       errors.probe = '没有解析到视频文件'
     } else if (!probed.value.some(item => item.ok)) {
@@ -380,7 +392,17 @@ function appendPickedPaths(picked) {
     if (value && !merged.includes(value)) merged.push(value)
   }
   pathsText.value = merged.join('\n')
-  probePaths()
+  // 文件夹需要后端递归展开，自动逐文件探测可能很慢，改为提示用户手动预览
+  if (merged.every(path => isVideoFile(baseName(path)))) {
+    probePaths()
+  } else {
+    probed.value = []
+    errors.probe = ''
+    notice.value = {
+      type: 'info',
+      text: '已添加文件夹路径，加入队列时会递归转码其中的视频；可点击“解析信息 / 预览方案”先查看展开结果。',
+    }
+  }
 }
 
 function removeProbedPath(item) {
@@ -745,15 +767,16 @@ onBeforeUnmount(() => {
           </template>
           <VCardTitle class="text-subtitle-1">新建转码任务</VCardTitle>
           <VCardSubtitle>
-            选择具体视频文件，设置目标编码/分辨率/帧率后加入后台队列。当前已输入 {{ sourceCount }} 个文件。
+            选择视频文件或文件夹，设置目标编码/分辨率/帧率后加入后台队列。文件夹会递归展开其中的视频。
+            当前已输入 {{ sourceCount }} 条路径。
           </VCardSubtitle>
         </VCardItem>
         <VDivider />
         <VCardText>
           <VTextarea
             v-model="pathsText"
-            label="视频文件绝对路径（每行一个）"
-            placeholder="/medias/Movies/示例 (2024)/示例 (2024) - 1080p.mkv"
+            label="视频文件/文件夹绝对路径（每行一个）"
+            placeholder="/medias/Movies/示例 (2024)&#10;/medias/TV/示例剧/Season 01"
             rows="3"
             auto-grow
             hide-details
@@ -761,7 +784,7 @@ onBeforeUnmount(() => {
           />
           <div class="vt-action-row">
             <VBtn prepend-icon="mdi-folder-open-outline" variant="tonal" @click="pickerOpen = true">
-              选择视频
+              选择视频/文件夹
             </VBtn>
             <VBtn
               prepend-icon="mdi-magnify-scan"
@@ -782,7 +805,7 @@ onBeforeUnmount(() => {
             </VBtn>
             <VSpacer />
             <span class="text-caption text-medium-emphasis">
-              只支持视频文件；文件必须位于插件“允许的根目录”内
+              支持视频文件或文件夹（递归处理其中的视频）；路径必须位于插件“允许的根目录”内
             </span>
           </div>
           <VAlert v-if="errors.probe" type="warning" variant="tonal" density="compact" class="mt-2">
@@ -854,63 +877,76 @@ onBeforeUnmount(() => {
 
           <div class="vt-section-title">输出参数</div>
           <VRow dense>
-            <VCol cols="12" sm="6" md="3">
+            <VCol cols="12" sm="6" md="2">
               <VSelect v-model="options.container" :items="CONTAINER_OPTIONS" label="容器" density="compact" hide-details />
             </VCol>
-            <VCol cols="12" sm="6" md="3">
+            <VCol cols="12" sm="6" md="4">
+              <VSelect v-model="options.video_mode" :items="VIDEO_MODE_OPTIONS" label="视频处理" density="compact" hide-details />
+            </VCol>
+            <VCol v-if="!copyVideo" cols="12" sm="6" md="3">
               <VSelect v-model="options.codec" :items="codecItems" label="视频编码" density="compact" hide-details />
             </VCol>
-            <VCol cols="6" sm="3" md="2">
+            <VCol v-if="!copyVideo" cols="12" sm="6" md="3">
               <VSelect v-model="options.quality_mode" :items="QUALITY_MODE_OPTIONS" label="质量模式" density="compact" hide-details />
             </VCol>
-            <VCol cols="6" sm="3" md="2">
-              <VTextField
-                v-model.number="options.quality"
-                :label="qualityLabel"
-                type="number"
-                density="compact"
-                hide-details
-                :hint="qualityHint"
-              />
-            </VCol>
-            <VCol cols="12" sm="6" md="2">
-              <VSelect v-model="options.preset" :items="PRESET_OPTIONS" label="速度预设" density="compact" hide-details />
-            </VCol>
           </VRow>
-          <VRow dense class="mt-1">
-            <VCol cols="12" sm="6" md="3">
-              <VSelect v-model="options.resolution" :items="RESOLUTION_OPTIONS" label="分辨率" density="compact" hide-details />
-            </VCol>
-            <VCol v-if="selectedResolutionNeedsWidth" cols="12" sm="6" md="2">
-              <VTextField
-                v-model.number="options.custom_width"
-                label="自定义宽度（px）"
-                type="number"
-                density="compact"
-                hide-details
-                min="320"
-                max="7680"
-              />
-            </VCol>
-            <VCol cols="12" sm="6" md="3">
-              <VSelect v-model="options.fps" :items="FPS_OPTIONS" label="目标帧率" density="compact" hide-details />
-            </VCol>
-            <VCol v-if="selectedFpsNeedsCustom" cols="12" sm="6" md="2">
-              <VTextField
-                v-model="options.fps_custom"
-                label="自定义帧率"
-                placeholder="23.976 或 24000/1001"
-                density="compact"
-                hide-details
-              />
-            </VCol>
-            <VCol cols="12" sm="6" md="3">
-              <VSelect v-model="options.pixel_format" :items="PIXEL_FORMAT_OPTIONS" label="像素位深" density="compact" hide-details />
-            </VCol>
-            <VCol cols="12" sm="6" md="3">
-              <VSelect v-model="options.hdr" :items="HDR_OPTIONS" label="HDR 处理" density="compact" hide-details />
-            </VCol>
-          </VRow>
+          <template v-if="!copyVideo">
+            <VRow dense class="mt-1">
+              <VCol cols="6" sm="3" md="2">
+                <VTextField
+                  v-model.number="options.quality"
+                  :label="qualityLabel"
+                  type="number"
+                  density="compact"
+                  hide-details
+                  :hint="qualityHint"
+                />
+              </VCol>
+              <VCol cols="12" sm="6" md="2">
+                <VSelect v-model="options.preset" :items="PRESET_OPTIONS" label="速度预设" density="compact" hide-details />
+              </VCol>
+              <VCol cols="12" sm="6" md="3">
+                <VSelect v-model="options.resolution" :items="RESOLUTION_OPTIONS" label="分辨率" density="compact" hide-details />
+              </VCol>
+              <VCol v-if="selectedResolutionNeedsWidth" cols="12" sm="6" md="2">
+                <VTextField
+                  v-model.number="options.custom_width"
+                  label="自定义宽度（px）"
+                  type="number"
+                  density="compact"
+                  hide-details
+                  min="320"
+                  max="7680"
+                />
+              </VCol>
+              <VCol cols="12" sm="6" md="3">
+                <VSelect v-model="options.fps" :items="FPS_OPTIONS" label="目标帧率" density="compact" hide-details />
+              </VCol>
+            </VRow>
+            <VRow dense class="mt-1">
+              <VCol v-if="selectedFpsNeedsCustom" cols="12" sm="6" md="2">
+                <VTextField
+                  v-model="options.fps_custom"
+                  label="自定义帧率"
+                  placeholder="23.976 或 24000/1001"
+                  density="compact"
+                  hide-details
+                />
+              </VCol>
+              <VCol cols="12" sm="6" md="3">
+                <VSelect v-model="options.pixel_format" :items="PIXEL_FORMAT_OPTIONS" label="像素位深" density="compact" hide-details />
+              </VCol>
+              <VCol cols="12" sm="6" md="3">
+                <VSelect v-model="options.hdr" :items="HDR_OPTIONS" label="HDR 处理" density="compact" hide-details />
+              </VCol>
+            </VRow>
+          </template>
+          <VAlert v-if="copyVideo" type="info" variant="tonal" density="compact" class="mt-3">
+            <div class="vt-plan-hint">
+              <VIcon icon="mdi-content-copy" size="18" class="me-1" />
+              已选择复制原视频流：视频不重新编码，分辨率/帧率/位深/HDR/编码器等设置不会生效；音频、字幕与容器仍按下方设置处理。
+            </div>
+          </VAlert>
           <VRow dense class="mt-1">
             <VCol cols="12" sm="6" md="2">
               <VSelect v-model="options.audio_codec" :items="AUDIO_CODEC_OPTIONS" label="音频编码" density="compact" hide-details />
@@ -938,14 +974,14 @@ onBeforeUnmount(() => {
             <VExpansionPanel>
               <VExpansionPanelTitle>
                 <VIcon icon="mdi-tune" size="18" class="me-2" />
-                高级选项：加速策略 / 输出位置 / 安全开关
+                高级选项：{{ copyVideo ? '输出位置 / 安全开关' : '加速策略 / 输出位置 / 安全开关' }}
               </VExpansionPanelTitle>
               <VExpansionPanelText>
                 <VRow dense>
-                  <VCol cols="12" sm="6" md="3">
+                  <VCol v-if="!copyVideo" cols="12" sm="6" md="3">
                     <VSelect v-model="options.acceleration" :items="ACCELERATION_OPTIONS" label="加速策略" density="compact" hide-details />
                   </VCol>
-                  <VCol cols="12" sm="6" md="3">
+                  <VCol v-if="!copyVideo" cols="12" sm="6" md="3">
                     <VSelect v-model="options.hw_decode" :items="HW_DECODE_OPTIONS" label="硬件解码" density="compact" hide-details />
                   </VCol>
                   <VCol cols="12" sm="6" md="3">

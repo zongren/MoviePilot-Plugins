@@ -379,5 +379,117 @@ class ManagerTest(unittest.TestCase):
         self.assertIn("中断", snapshot["jobs"][0]["error"])
 
 
+    def wait_all_finished(self, expected: int, timeout: float = 25.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            snapshot = self.manager.snapshot()
+            jobs = snapshot["jobs"]
+            if len(jobs) >= expected and all(
+                job["status"] in {"completed", "failed", "cancelled"} for job in jobs
+            ):
+                return jobs
+            time.sleep(0.05)
+        self.fail(f"等待任务结束超时：{self.manager.snapshot()}")
+
+    def make_library(self) -> pathlib.Path:
+        library = self.root / "library"
+        (library / "sub").mkdir(parents=True)
+        (library / "a.mkv").write_bytes(b"a")
+        (library / "sub" / "b.mkv").write_bytes(b"b")
+        (library / "notes.txt").write_text("x")
+        return library
+
+    def test_add_jobs_from_folder_recursively(self):
+        config = self.make_config(acceleration="cpu")
+        manager = self.make_manager(config)
+        library = self.make_library()
+        result = manager.add_jobs([str(library)], {"container": "mkv", "codec": "h264"})
+        self.assertTrue(result["success"], result)
+        self.assertEqual(len(result["created"]), 2)
+        self.assertEqual(
+            {item["source"] for item in result["created"]},
+            {str(library / "a.mkv"), str(library / "sub" / "b.mkv")},
+        )
+        jobs = self.wait_all_finished(2)
+        self.assertTrue(all(job["status"] == "completed" for job in jobs))
+        self.assertTrue((self.output / "a.transcoded.mkv").is_file())
+        self.assertTrue((self.output / "b.transcoded.mkv").is_file())
+
+    def test_add_jobs_folder_skips_transcoded_outputs(self):
+        config = self.make_config(acceleration="cpu")
+        manager = self.make_manager(config)
+        library = self.make_library()
+        (library / "a.transcoded.mkv").write_bytes(b"previous output")
+        (library / "sub" / "b.transcoded (2).mkv").write_bytes(b"previous output")
+        result = manager.add_jobs([str(library)], {"container": "mkv", "codec": "h264"})
+        self.assertTrue(result["success"], result)
+        self.assertEqual(len(result["created"]), 2)
+        self.assertEqual(
+            {item["source"] for item in result["created"]},
+            {str(library / "a.mkv"), str(library / "sub" / "b.mkv")},
+        )
+
+    def test_add_jobs_folder_and_file_deduplicated(self):
+        config = self.make_config(acceleration="cpu")
+        manager = self.make_manager(config)
+        library = self.make_library()
+        result = manager.add_jobs(
+            [str(library), str(library / "a.mkv")], {"container": "mkv", "codec": "h264"}
+        )
+        self.assertTrue(result["success"], result)
+        self.assertEqual(len(result["created"]), 2)
+
+    def test_add_jobs_empty_folder(self):
+        config = self.make_config(acceleration="cpu")
+        manager = self.make_manager(config)
+        empty = self.root / "empty"
+        empty.mkdir()
+        result = manager.add_jobs([str(empty)], None)
+        self.assertFalse(result["success"])
+        self.assertTrue(any("没有找到视频文件" in item["message"] for item in result["skipped"]))
+
+    def test_add_jobs_folder_truncates_at_limit(self):
+        config = self.make_config(acceleration="cpu")
+        manager = self.make_manager(config)
+        library = self.make_library()
+        with mock.patch("transcoder.MAX_BATCH_JOBS", 1):
+            result = manager.add_jobs([str(library)], {"container": "mkv", "codec": "h264"})
+        self.assertTrue(result["success"], result)
+        self.assertEqual(len(result["created"]), 1)
+        self.assertTrue(any("超出部分" in item["message"] for item in result["skipped"]))
+
+    def test_probe_preview_expands_folder(self):
+        config = self.make_config(acceleration="cpu")
+        manager = self.make_manager(config)
+        library = self.make_library()
+        preview = manager.probe_preview([str(library)], {"container": "mkv", "codec": "h264"})
+        self.assertTrue(preview["success"], preview)
+        self.assertEqual(preview["total"], 2)
+        self.assertFalse(preview["truncated"])
+        self.assertEqual(
+            {item["path"] for item in preview["items"]},
+            {str(library / "a.mkv"), str(library / "sub" / "b.mkv")},
+        )
+        self.assertTrue(all(item["ok"] for item in preview["items"]))
+
+    def test_copy_video_job(self):
+        config = self.make_config(acceleration="cpu")
+        manager = self.make_manager(config)
+        result = manager.add_jobs(
+            [str(self.source)],
+            {"video_mode": "copy", "audio_codec": "aac", "container": "mkv"},
+        )
+        self.assertTrue(result["success"], result)
+        created = result["created"][0]
+        self.assertEqual(created["video_mode"], "copy")
+        self.assertTrue(created["copy_video"])
+        self.assertEqual(created["encoder"], "copy")
+        self.assertIn("复制原视频流", created["encoder_label"])
+        self.assertIn("复制原视频流", created["codec_label"])
+        job = self.wait_status({"completed", "failed", "cancelled"})
+        self.assertEqual(job["status"], "completed")
+        self.assertTrue((self.output / "source.transcoded.mkv").is_file())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

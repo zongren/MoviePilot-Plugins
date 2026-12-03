@@ -16,10 +16,14 @@ if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
 from config import (  # noqa: E402
+    MAX_BATCH_JOBS,
     JobOptions,
     PluginConfig,
     build_output_path,
+    collect_video_files,
+    expand_video_sources,
     filter_expression_fps,
+    is_transcoded_output,
     is_video_file,
     normalize_path_list,
     parse_fps,
@@ -107,6 +111,14 @@ class PluginConfigTest(unittest.TestCase):
         self.assertEqual(options.output_mode, "directory")
         self.assertEqual(options.output_dir, "/medias/out")
         self.assertEqual(options.filename_suffix, ".small")
+
+    def test_video_mode_defaults_and_merge(self):
+        config = PluginConfig.from_dict({})
+        self.assertEqual(config.default_video_mode, "encode")
+        self.assertEqual(config.default_options().video_mode, "encode")
+        config = PluginConfig.from_dict({"default_video_mode": "COPY"})
+        self.assertEqual(config.default_video_mode, "copy")
+        self.assertEqual(config.default_options().video_mode, "copy")
 
 
 class JobOptionsTest(unittest.TestCase):
@@ -291,6 +303,123 @@ class PathSafetyTest(unittest.TestCase):
             ["/a.mkv", "/b.mkv"],
         )
         self.assertEqual(len(normalize_path_list([f"/{i}" for i in range(300)])), 200)
+
+
+    def test_video_mode_normalization(self):
+        self.assertEqual(JobOptions.from_dict({}).video_mode, "encode")
+        self.assertEqual(JobOptions.from_dict({"video_mode": "COPY"}).video_mode, "copy")
+        self.assertEqual(JobOptions.from_dict({"video_mode": "bogus"}).video_mode, "encode")
+        # 复制视频流时忽略只有重新编码才需要的参数校验
+        options = JobOptions.from_dict(
+            {
+                "video_mode": "copy",
+                "container": "mp4",
+                "codec": "vp9",
+                "resolution": "custom",
+                "custom_width": 10,
+                "fps": "custom",
+                "fps_custom": "bad",
+            }
+        )
+        self.assertEqual(options.validate(), [])
+        self.assertTrue(JobOptions.from_dict({"container": "mp4", "codec": "vp9"}).validate())
+
+
+class FolderExpansionTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="videotranscoder-expand-")
+        self.root = pathlib.Path(self.temp.name)
+        self.library = self.root / "library"
+        self.movies = self.library / "Movies"
+        self.season = self.library / "TV" / "Show" / "Season 01"
+        self.movies.mkdir(parents=True)
+        self.season.mkdir(parents=True)
+        self.movie = self.movies / "movie.mkv"
+        self.movie.write_bytes(b"x")
+        self.ep1 = self.season / "S01E01.mp4"
+        self.ep1.write_bytes(b"x")
+        self.ep2 = self.season / "S01E02.MKV"
+        self.ep2.write_bytes(b"x")
+        self.transcoded = self.season / "S01E01.transcoded.mkv"
+        self.transcoded.write_bytes(b"x")
+        (self.season / "notes.txt").write_text("x")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_is_transcoded_output(self):
+        self.assertTrue(is_transcoded_output("movie.transcoded.mkv", ".transcoded"))
+        self.assertTrue(is_transcoded_output("movie.transcoded (2).mkv", ".transcoded"))
+        self.assertFalse(is_transcoded_output("movie.mkv", ".transcoded"))
+        self.assertFalse(is_transcoded_output("movie.transcoded.mkv", ""))
+
+    def test_collect_video_files_is_recursive_and_sorted(self):
+        files, truncated = collect_video_files(str(self.library), limit=MAX_BATCH_JOBS)
+        self.assertFalse(truncated)
+        self.assertEqual(
+            [pathlib.Path(item).name for item in files],
+            ["movie.mkv", "S01E01.mp4", "S01E01.transcoded.mkv", "S01E02.MKV"],
+        )
+
+    def test_collect_video_files_excludes_transcoded_outputs(self):
+        files, _ = collect_video_files(str(self.library), exclude_suffix=".transcoded")
+        names = [pathlib.Path(item).name for item in files]
+        self.assertNotIn("S01E01.transcoded.mkv", names)
+        self.assertEqual(len(files), 3)
+
+    def test_collect_video_files_limit(self):
+        files, truncated = collect_video_files(str(self.season), limit=1)
+        self.assertEqual(len(files), 1)
+        self.assertTrue(truncated)
+
+    def test_expand_files_and_folders_with_deduplication(self):
+        files, errors, truncated = expand_video_sources(
+            [str(self.library), str(self.movie)], [str(self.root)]
+        )
+        self.assertEqual(errors, [])
+        self.assertFalse(truncated)
+        self.assertEqual(len(files), 4)
+        self.assertEqual(files.count(str(self.movie)), 1)
+
+    def test_expand_skips_transcoded_outputs(self):
+        files, errors, _ = expand_video_sources(
+            [str(self.library)], [str(self.root)], exclude_suffix=".transcoded"
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(len(files), 3)
+        self.assertNotIn(str(self.transcoded), files)
+
+    def test_expand_errors(self):
+        empty = self.root / "empty"
+        empty.mkdir()
+        files, errors, _ = expand_video_sources([str(empty)], [str(self.root)])
+        self.assertEqual(files, [])
+        self.assertIn("没有找到视频文件", errors[0]["message"])
+
+        files, errors, _ = expand_video_sources(["relative.mkv"], [str(self.root)])
+        self.assertEqual(files, [])
+        self.assertIn("绝对路径", errors[0]["message"])
+
+        files, errors, _ = expand_video_sources([str(self.library)], [str(self.movies)])
+        self.assertEqual(files, [])
+        self.assertIn("允许的根目录", errors[0]["message"])
+
+        files, errors, _ = expand_video_sources([str(self.root / "missing")], [str(self.root)])
+        self.assertEqual(files, [])
+        self.assertIn("不存在", errors[0]["message"])
+
+        notes = self.season / "notes.txt"
+        files, errors, _ = expand_video_sources([str(notes)], [str(self.root)])
+        self.assertEqual(files, [])
+        self.assertIn("不是常见的视频文件", errors[0]["message"])
+
+    def test_expand_truncates_to_limit(self):
+        files, errors, truncated = expand_video_sources(
+            [str(self.library)], [str(self.root)], limit=2
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(len(files), 2)
+        self.assertTrue(truncated)
 
 
 if __name__ == "__main__":

@@ -33,7 +33,7 @@
 在 MoviePilot 的「插件市场」中添加本仓库地址：
 
 ```
-https://github.com/TimoYoung/MoviePilot-Plugins/
+https://github.com/zongren/MoviePilot-Plugins/
 ```
 
 然后搜索“媒体同步守护”安装（MoviePilot v2 插件，要求 `>=2.10.0`）。
@@ -220,6 +220,7 @@ v1.0.4 起生效。
 
 ## 版本历史
 
+- **v1.0.7**：插件作者与仓库地址更新为 zongren（https://github.com/zongren/MoviePilot-Plugins）。
 - **v1.0.6**：新增无任务残留文件扫描与清理页；手动删除上限提高到 1000 项。
 - **v1.0.5**：修复扫描误报（BDMV 目录媒体 inode 展开、整理历史缺失 hash 按来源兜底、单文件非视频不再计入）。
 - **v1.0.4**：批量删除互为主辅种种子时允许一起删下载文件。

@@ -415,5 +415,112 @@ class AttemptsTest(unittest.TestCase):
         self.assertIn("attempts", preview)
 
 
+class CopyVideoTest(unittest.TestCase):
+    def setUp(self):
+        self.config = PluginConfig()
+        self.caps = fake_caps()
+
+    def test_copy_video_does_not_need_encoder(self):
+        caps = fake_caps(nvenc_h264=False, nvenc_hevc=False)
+        caps.cpu = {}
+        media = fake_media(codec="hevc", bit_depth=10)
+        options = base_options(video_mode="copy")
+        plan = build_plan(media, options, self.config, caps)
+        self.assertTrue(plan.copy_video)
+        self.assertEqual(plan.video_mode, "copy")
+        self.assertEqual(plan.encoder, "copy")
+        self.assertEqual(plan.encoder_kind, "copy")
+        self.assertFalse(plan.hw_decode)
+        self.assertEqual(plan.bit_depth, 10)
+        self.assertEqual(plan.quality_args, [])
+        self.assertEqual(plan.preset_args, [])
+        self.assertIsNone(plan.pix_fmt)
+        self.assertIn("复制原视频流", plan.summary())
+        self.assertIn("复制原视频流", plan.encoder_label)
+        command = build_command(plan, media, options, self.config, "/tmp/out.mkv")
+        self.assertIn("-c:v", command)
+        self.assertEqual(command[command.index("-c:v") + 1], "copy")
+        self.assertNotIn("-vf", command)
+        self.assertNotIn("-crf", command)
+        self.assertNotIn("-preset", command)
+        self.assertNotIn("hevc_nvenc", command)
+        self.assertNotIn("-pix_fmt", command)
+
+    def test_copy_video_attempts_are_single(self):
+        attempts = build_attempts(
+            fake_media(), base_options(video_mode="copy"), self.config, self.caps
+        )
+        self.assertEqual(len(attempts), 1)
+        self.assertTrue(attempts[0].copy_video)
+
+    def test_copy_video_transcodes_audio_only(self):
+        media = fake_media(audio_codecs=["dts", "truehd"])
+        options = base_options(
+            video_mode="copy", audio_codec="aac", audio_bitrate=256, container="mp4"
+        )
+        plan = build_plan(media, options, self.config, self.caps)
+        self.assertEqual(plan.audio_mode, "encode")
+        self.assertEqual(plan.audio_codec, "aac")
+        self.assertIn("aac", plan.audio_args)
+        self.assertIn("256k", plan.audio_args)
+        command = build_command(plan, media, options, self.config, "/tmp/out.mp4")
+        self.assertEqual(command[command.index("-c:v") + 1], "copy")
+        self.assertIn("-c:a", command)
+        self.assertIn("aac", command)
+        self.assertIn("+faststart", command)
+
+    def test_copy_video_warns_about_ignored_encode_options(self):
+        caps = fake_caps(filters=set())
+        media = fake_media(bit_depth=10, hdr=True)
+        options = base_options(
+            video_mode="copy",
+            resolution="1080p",
+            fps="30",
+            pixel_format="8bit",
+            hdr="tonemap",
+            preset="slow",
+        )
+        plan = build_plan(media, options, self.config, caps)
+        self.assertTrue(any("不会生效" in warning for warning in plan.warnings))
+        self.assertEqual(plan.video_filters, [])
+        command = build_command(plan, media, options, self.config, "/tmp/out.mkv")
+        self.assertNotIn("-vf", command)
+
+    def test_copy_video_mp4_compatibility_warning(self):
+        media = fake_media(codec="vp9")
+        options = base_options(video_mode="copy", container="mp4")
+        plan = build_plan(media, options, self.config, self.caps)
+        self.assertTrue(any("MP4" in warning for warning in plan.warnings))
+
+        media = fake_media(codec="h264")
+        plan = build_plan(media, options, self.config, self.caps)
+        self.assertFalse(any("兼容性较差" in warning for warning in plan.warnings))
+
+    def test_copy_video_keeps_rotation_metadata(self):
+        media = fake_media()
+        media.video.rotation = 90
+        options = base_options(video_mode="copy")
+        plan = build_plan(media, options, self.config, self.caps)
+        command = build_command(plan, media, options, self.config, "/tmp/out.mkv")
+        self.assertNotIn("rotate=0", command)
+
+    def test_copy_video_remux_without_audio_transcode(self):
+        media = fake_media(audio_codecs=["eac3"])
+        options = base_options(video_mode="copy", audio_codec="copy")
+        plan = build_plan(media, options, self.config, self.caps)
+        self.assertEqual(plan.audio_mode, "copy")
+        command = build_command(plan, media, options, self.config, "/tmp/out.mkv")
+        self.assertIn("-c:a", command)
+        self.assertEqual(command[command.index("-c:a") + 1], "copy")
+
+    def test_copy_video_preview(self):
+        media = fake_media(codec="hevc", bit_depth=10)
+        preview = build_plan_preview(media, base_options(video_mode="copy"), self.config, self.caps)
+        self.assertTrue(preview["success"])
+        self.assertTrue(preview["plan"]["copy_video"])
+        self.assertEqual(preview["plan"]["encoder"], "copy")
+        self.assertEqual(len(preview["attempts"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

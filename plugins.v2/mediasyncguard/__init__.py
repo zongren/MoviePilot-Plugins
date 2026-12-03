@@ -29,11 +29,11 @@ class MediaSyncGuard(_PluginBase):
     # 插件图标
     plugin_icon = "mediasyncguard.png"
     # 插件版本
-    plugin_version = "1.0.6"
+    plugin_version = "1.0.7"
     # 插件作者
-    plugin_author = "TimoYoung"
+    plugin_author = "zongren"
     # 作者主页
-    author_url = "https://github.com/TimoYoung/MoviePilot-Plugins"
+    author_url = "https://github.com/zongren/MoviePilot-Plugins"
     # 插件配置项ID前缀
     plugin_config_prefix = "mediasyncguard_"
     # 加载顺序

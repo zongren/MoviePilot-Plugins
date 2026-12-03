@@ -35,11 +35,12 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:  # 作为插件包导入
     from .config import (
-        CODEC_LABELS,
+        MAX_BATCH_JOBS,
         JobOptions,
         PluginConfig,
         build_output_path,
         ensure_directory,
+        expand_video_sources,
         normalize_path_list,
         validate_source_path,
     )
@@ -48,11 +49,12 @@ try:  # 作为插件包导入
     from .plan import PlanError, build_attempts, build_command, build_plan_preview
 except ImportError:  # 单元测试直接以顶层模块导入
     from config import (  # type: ignore
-        CODEC_LABELS,
+        MAX_BATCH_JOBS,
         JobOptions,
         PluginConfig,
         build_output_path,
         ensure_directory,
+        expand_video_sources,
         normalize_path_list,
         validate_source_path,
     )
@@ -70,7 +72,6 @@ JOB_STATUS_TEXT = {
 }
 FINISHED_STATUSES = {"completed", "failed", "cancelled"}
 MAX_WORKERS = 4
-MAX_BATCH_JOBS = 50
 PROGRESS_SAVE_INTERVAL = 2.0
 PROGRESS_STALL_SECONDS = 1800.0
 
@@ -324,15 +325,7 @@ class TranscodeManager:
             return {"success": False, "message": "插件尚未启用，请先在配置页启用插件"}
         path_list = normalize_path_list(paths)
         if not path_list:
-            return {"success": False, "message": "请至少提供一个视频文件路径"}
-        if len(path_list) > MAX_BATCH_JOBS:
-            return {"success": False, "message": f"单次最多添加 {MAX_BATCH_JOBS} 个文件"}
-
-        caps = self.capabilities()
-        if not caps.ffmpeg_available:
-            return {"success": False, "message": f"ffmpeg 不可用：{caps.ffmpeg_error or caps.ffmpeg_path}"}
-        if not caps.ffprobe_available:
-            return {"success": False, "message": "ffprobe 不可用，无法读取视频信息"}
+            return {"success": False, "message": "请至少提供一个视频文件或文件夹路径"}
 
         base_options = config.default_options()
         job_options = JobOptions.from_dict(options or {}, fallback=base_options)
@@ -340,9 +333,38 @@ class TranscodeManager:
         if errors:
             return {"success": False, "message": "；".join(errors)}
 
+        caps = self.capabilities()
+        if not caps.ffmpeg_available:
+            return {"success": False, "message": f"ffmpeg 不可用：{caps.ffmpeg_error or caps.ffmpeg_path}"}
+        if not caps.ffprobe_available:
+            return {"success": False, "message": "ffprobe 不可用，无法读取视频信息"}
+
+        source_files, path_errors, truncated = expand_video_sources(
+            path_list,
+            config.effective_allowed_roots,
+            limit=MAX_BATCH_JOBS,
+            exclude_suffix=job_options.filename_suffix,
+        )
         created: List[Dict[str, Any]] = []
-        skipped: List[Dict[str, str]] = []
-        for path in path_list:
+        skipped: List[Dict[str, str]] = [
+            {"path": item["path"], "message": item["message"]} for item in path_errors
+        ]
+        if truncated:
+            skipped.append(
+                {
+                    "path": "",
+                    "message": f"单次最多处理 {MAX_BATCH_JOBS} 个视频文件，超出部分未加入队列",
+                }
+            )
+        if not source_files:
+            return {
+                "success": False,
+                "created": [],
+                "skipped": skipped,
+                "message": "没有可加入的视频文件",
+            }
+
+        for path in source_files:
             error = validate_source_path(path, config.effective_allowed_roots)
             if error:
                 skipped.append({"path": path, "message": error})
@@ -402,7 +424,9 @@ class TranscodeManager:
                 "eta_seconds": None,
                 "container": job_options.container,
                 "codec": job_options.codec,
-                "codec_label": CODEC_LABELS.get(job_options.codec, job_options.codec),
+                "codec_label": primary.codec_label,
+                "video_mode": job_options.video_mode,
+                "copy_video": primary.copy_video,
                 "encoder": primary.encoder,
                 "encoder_kind": primary.encoder_kind,
                 "encoder_label": primary.encoder_label,
@@ -456,14 +480,21 @@ class TranscodeManager:
         config = self.config()
         path_list = normalize_path_list(paths)
         if not path_list:
-            return {"success": False, "message": "请提供至少一个视频文件路径"}
-        if len(path_list) > MAX_BATCH_JOBS:
-            return {"success": False, "message": f"单次最多解析 {MAX_BATCH_JOBS} 个文件"}
+            return {"success": False, "message": "请提供至少一个视频文件或文件夹路径"}
         caps = self.capabilities()
         base_options = config.default_options()
         job_options = JobOptions.from_dict(options or {}, fallback=base_options)
-        items: List[Dict[str, Any]] = []
-        for path in path_list:
+        source_files, path_errors, truncated = expand_video_sources(
+            path_list,
+            config.effective_allowed_roots,
+            limit=MAX_BATCH_JOBS,
+            exclude_suffix=job_options.filename_suffix,
+        )
+        items: List[Dict[str, Any]] = [
+            {"path": item["path"], "ok": False, "message": item["message"]}
+            for item in path_errors
+        ]
+        for path in source_files:
             error = validate_source_path(path, config.effective_allowed_roots)
             if error:
                 items.append({"path": path, "ok": False, "message": error})
@@ -486,7 +517,18 @@ class TranscodeManager:
                     "dest_error": path_error or "",
                 }
             )
-        return {"success": True, "items": items, "defaults": job_options.to_dict()}
+        return {
+            "success": True,
+            "items": items,
+            "defaults": job_options.to_dict(),
+            "total": len(source_files),
+            "truncated": truncated,
+            "message": (
+                f"视频文件超过单次解析上限（{MAX_BATCH_JOBS} 个），仅显示前 {MAX_BATCH_JOBS} 个"
+                if truncated
+                else ""
+            ),
+        }
 
     def snapshot(self) -> Dict[str, Any]:
         config = self.config()
@@ -774,6 +816,9 @@ class TranscodeManager:
                 job["attempt"] = index + 1
                 job["attempt_label"] = plan.attempt_label
                 job["plan"] = plan.to_dict()
+                job["codec_label"] = plan.codec_label
+                job["video_mode"] = plan.video_mode
+                job["copy_video"] = plan.copy_video
                 job["encoder"] = plan.encoder
                 job["encoder_kind"] = plan.encoder_kind
                 job["encoder_label"] = plan.encoder_label
@@ -799,7 +844,7 @@ class TranscodeManager:
                 continue
             self._log_message(
                 "info",
-                f"转码任务 {job_id} 第 {index + 1} 次尝试：{plan.encoder}"
+                f"转码任务 {job_id} 第 {index + 1} 次尝试：{plan.encoder_label}"
                 f"（硬件解码={'是' if plan.hw_decode else '否'}），输出：{dest}",
             )
             started = _now()

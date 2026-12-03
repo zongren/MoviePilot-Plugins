@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createVuetify } from 'vuetify'
+import { VSelect } from 'vuetify/components'
 import * as components from 'vuetify/components'
 import * as directives from 'vuetify/directives'
 import Config from '../../src/components/Config.vue'
+import FilePickerDialog from '../../src/components/FilePickerDialog.vue'
 import Page from '../../src/components/Page.vue'
 import {
   baseName,
@@ -44,6 +46,7 @@ function mountComponent(component, props) {
 const DEFAULTS = {
   container: 'mkv',
   codec: 'hevc',
+  video_mode: 'encode',
   quality_mode: 'crf',
   quality: 23,
   preset: 'medium',
@@ -169,6 +172,98 @@ describe('provider helpers', () => {
     expect(formatDuration(3661)).toBe('1:01:01')
     expect(formatEta(3660)).toContain('时')
     expect(formatPercent(42.5)).toBe('42.5%')
+  })
+})
+
+describe('VideoTranscoder FilePickerDialog.vue', () => {
+  it('lists folders with checkboxes and can add the current folder', async () => {
+    const api = {
+      get: vi.fn(async url => {
+        if (url === 'system/setting/public/Storages') return { data: [] }
+        throw new Error(`unexpected GET ${url}`)
+      }),
+      post: vi.fn(async (url, body) => {
+        if (url !== 'storage/list') throw new Error(`unexpected POST ${url}`)
+        expect(body.path).toBe('/medias')
+        return {
+          data: [
+            { type: 'dir', name: 'TV', path: '/medias/TV' },
+            { type: 'file', name: 'movie.mkv', path: '/medias/movie.mkv', size: 1024, modify_time: 0 },
+          ],
+        }
+      }),
+    }
+    const view = mountComponent(FilePickerDialog, { api, modelValue: false, initialPath: '/medias' })
+    await view.setProps({ modelValue: true })
+    await flushPromises()
+    await flushPromises()
+
+    expect(document.body.textContent).toContain('选择视频文件或文件夹')
+    expect(document.body.textContent).toContain('TV')
+    expect(document.body.textContent).toContain('递归')
+    // 文件夹与视频文件都提供勾选框
+    expect(document.body.querySelectorAll('.v-checkbox').length).toBeGreaterThanOrEqual(2)
+
+    const folderButton = Array.from(document.body.querySelectorAll('button'))
+      .find(node => (node.textContent || '').includes('添加当前文件夹'))
+    expect(folderButton).toBeTruthy()
+    folderButton.click()
+    await flushPromises()
+    expect(wrapper.emitted('confirm')[0][0]).toEqual(['/medias'])
+  })
+})
+
+describe('VideoTranscoder Page.vue copy video mode', () => {
+  it('hides video encode options when copying the video stream', async () => {
+    const api = createPageApi()
+    const view = mountComponent(Page, { api })
+    await flushPromises()
+    await flushPromises()
+
+    expect(view.text()).toContain('速度预设')
+
+    const videoModeSelect = view.findAllComponents(VSelect)
+      .find(node => node.props('label') === '视频处理')
+    expect(videoModeSelect).toBeTruthy()
+    expect(videoModeSelect.props('items').map(item => item.value)).toContain('copy')
+    videoModeSelect.setValue('copy')
+    await flushPromises()
+
+    expect(view.text()).toContain('已选择复制原视频流')
+    expect(view.text()).not.toContain('速度预设')
+  })
+
+  it('submits paths and video_mode to the add-jobs API', async () => {
+    const api = createPageApi()
+    api.post = vi.fn(async url => {
+      if (url === 'plugin/VideoTranscoder/jobs/add') {
+        return { success: true, created: [], skipped: [], message: '已加入 1 个任务' }
+      }
+      throw new Error(`unexpected POST ${url}`)
+    })
+    const view = mountComponent(Page, { api })
+    await flushPromises()
+    await flushPromises()
+
+    const textarea = view.find('textarea')
+    expect(textarea.exists()).toBe(true)
+    await textarea.setValue('/medias/TV/Show/Season 01')
+    await flushPromises()
+
+    const addButton = Array.from(view.element.querySelectorAll('button'))
+      .find(node => (node.textContent || '').includes('加入转码队列'))
+    expect(addButton).toBeTruthy()
+    expect(addButton.disabled).toBe(false)
+    addButton.click()
+    await flushPromises()
+
+    expect(api.post).toHaveBeenCalledWith(
+      'plugin/VideoTranscoder/jobs/add',
+      expect.objectContaining({
+        paths: ['/medias/TV/Show/Season 01'],
+        options: expect.objectContaining({ video_mode: 'encode' }),
+      }),
+    )
   })
 })
 

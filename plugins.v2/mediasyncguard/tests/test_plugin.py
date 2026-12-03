@@ -48,7 +48,7 @@ class PluginMetadataTest(unittest.TestCase):
         self.assertTrue(MediaSyncGuard.plugin_version)
         self.assertEqual(MediaSyncGuard.plugin_config_prefix, "mediasyncguard_")
         self.assertTrue(MediaSyncGuard.plugin_icon.endswith(".png"))
-        self.assertEqual(MediaSyncGuard.plugin_author, "TimoYoung")
+        self.assertEqual(MediaSyncGuard.plugin_author, "zongren")
         self.assertEqual(MediaSyncGuard.auth_level, 1)
         self.assertTrue(MediaSyncGuard.__doc__)
 

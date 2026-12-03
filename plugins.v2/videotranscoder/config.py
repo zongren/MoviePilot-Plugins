@@ -33,6 +33,8 @@ VIDEO_EXTENSIONS = frozenset(
 
 CONTAINERS = ("mkv", "mp4")
 CODECS = ("h264", "hevc", "av1", "vp9")
+# 视频处理方式：重新编码 / 直接复制源视频流（仅转码音频、字幕或换容器）
+VIDEO_MODES = ("encode", "copy")
 QUALITY_MODES = ("crf", "bitrate")
 PRESETS = ("veryfast", "fast", "medium", "slow", "veryslow")
 RESOLUTIONS = ("keep", "2160p", "1440p", "1080p", "720p", "480p", "custom")
@@ -68,6 +70,8 @@ BITRATE_LIMITS = (100, 100000)
 AUDIO_BITRATE_LIMITS = (32, 640)
 CUSTOM_WIDTH_LIMITS = (320, 7680)
 MAX_PATH_ITEMS = 200
+# 单次批量转码/解析的最大文件数；选择文件夹时会递归展开后再按此上限截断
+MAX_BATCH_JOBS = 200
 
 # 帧率的精确分数表示，避免 23.976 被舍入成 23.98
 FPS_FRACTIONS = {
@@ -228,6 +232,7 @@ class JobOptions:
 
     container: str = "mkv"
     codec: str = "hevc"
+    video_mode: str = "encode"
     quality_mode: str = "crf"
     quality: int = 23
     preset: str = "medium"
@@ -278,6 +283,7 @@ class JobOptions:
         options = cls(
             container=_as_choice(pick("container"), CONTAINERS, base.container),
             codec=_as_choice(pick("codec"), CODECS, base.codec),
+            video_mode=_as_choice(pick("video_mode"), VIDEO_MODES, base.video_mode),
             quality_mode=_as_choice(pick("quality_mode"), QUALITY_MODES, base.quality_mode),
             quality=_as_int(pick("quality"), base.quality),
             preset=_as_choice(pick("preset"), PRESETS, base.preset),
@@ -318,6 +324,7 @@ class JobOptions:
         result = JobOptions(**self.to_dict())
         result.container = _as_choice(result.container, CONTAINERS, "mkv")
         result.codec = _as_choice(result.codec, CODECS, "hevc")
+        result.video_mode = _as_choice(result.video_mode, VIDEO_MODES, "encode")
         result.quality_mode = _as_choice(result.quality_mode, QUALITY_MODES, "crf")
         result.preset = _as_choice(result.preset, PRESETS, "medium")
         result.resolution = _as_choice(result.resolution, RESOLUTIONS, "keep")
@@ -356,7 +363,8 @@ class JobOptions:
     def validate(self) -> List[str]:
         """返回阻断性问题列表；媒体相关的问题由 plan 进一步校验。"""
         errors: List[str] = []
-        if self.container == "mp4" and self.codec == "vp9":
+        copy_video = self.video_mode == "copy"
+        if not copy_video and self.container == "mp4" and self.codec == "vp9":
             errors.append("VP9 视频建议使用 MKV 容器（MP4 对 VP9 支持不完整）")
         if self.container == "mp4" and self.audio_codec == "flac":
             errors.append("FLAC 音频不支持 MP4 容器，请选择 AAC/AC3/EAC3 或改用 MKV")
@@ -367,12 +375,12 @@ class JobOptions:
             minimum, maximum = QUALITY_LIMITS.get(self.codec, (0, 63))
             if not minimum <= self.quality <= maximum:
                 errors.append(f"{CODEC_LABELS.get(self.codec, self.codec)} 质量值需在 {minimum}~{maximum} 之间")
-        if self.resolution == "custom":
+        if not copy_video and self.resolution == "custom":
             if not CUSTOM_WIDTH_LIMITS[0] <= self.custom_width <= CUSTOM_WIDTH_LIMITS[1]:
                 errors.append(
                     f"自定义宽度需在 {CUSTOM_WIDTH_LIMITS[0]}~{CUSTOM_WIDTH_LIMITS[1]} 之间"
                 )
-        if self.fps == "custom":
+        if not copy_video and self.fps == "custom":
             if not parse_fps(self.fps_custom):
                 errors.append("自定义帧率无效，请填写 23.976 或 24000/1001 这样的值")
         if self.output_mode == "directory":
@@ -436,6 +444,7 @@ class PluginConfig:
     # 默认转码参数
     default_container: str = "mkv"
     default_codec: str = "hevc"
+    default_video_mode: str = "encode"
     default_quality_mode: str = "crf"
     default_quality: int = 23
     default_preset: str = "medium"
@@ -473,6 +482,9 @@ class PluginConfig:
             hw_decode=_as_choice(data.get("hw_decode"), HW_DECODES, "auto"),
             default_container=_as_choice(data.get("default_container"), CONTAINERS, "mkv"),
             default_codec=_as_choice(data.get("default_codec"), CODECS, "hevc"),
+            default_video_mode=_as_choice(
+                data.get("default_video_mode"), VIDEO_MODES, "encode"
+            ),
             default_quality_mode=_as_choice(
                 data.get("default_quality_mode"), QUALITY_MODES, "crf"
             ),
@@ -544,6 +556,7 @@ class PluginConfig:
         return JobOptions(
             container=self.default_container,
             codec=self.default_codec,
+            video_mode=self.default_video_mode,
             quality_mode=self.default_quality_mode,
             quality=quality,
             preset=self.default_preset,
@@ -616,6 +629,133 @@ def validate_source_path(path: str, allowed_roots: Iterable[str]) -> Optional[st
     except OSError as err:
         return f"无法读取文件信息：{err}"
     return None
+
+
+def _source_key(path: str) -> Tuple[str, str]:
+    """用于去重的路径键，兼容符号链接（同时比较原始路径与 realpath）。"""
+    text = str(path)
+    return (
+        os.path.normpath(os.path.abspath(text)),
+        os.path.normpath(os.path.realpath(text)),
+    )
+
+
+def is_transcoded_output(name: str, suffix: str) -> bool:
+    """判断文件名是否像插件自己生成的转码输出（如 ``movie.transcoded.mkv``）。"""
+    text = sanitize_suffix(suffix)
+    if not text:
+        return False
+    stem = Path(str(name or "")).stem
+    if not stem.endswith(text):
+        # 兼容重名时自动追加的序号：movie.transcoded (2).mkv
+        base, separator, tail = stem.rpartition(" (")
+        if not separator or not tail.endswith(")") or not tail[:-1].isdigit():
+            return False
+        stem = base
+    return bool(stem) and stem.endswith(text)
+
+
+def collect_video_files(
+    directory: str,
+    *,
+    exclude_suffix: str = "",
+    limit: int = MAX_BATCH_JOBS,
+) -> Tuple[List[str], bool]:
+    """递归收集目录内的视频文件。
+
+    返回 ``(files, truncated)``；``truncated`` 表示视频数量超过 ``limit`` 被截断。
+    结果按路径排序以保证稳定的队列顺序；``exclude_suffix`` 用于跳过插件生成的
+    转码输出，避免对 ``*.transcoded.mkv`` 这类文件重复转码。
+    """
+    target = Path(str(directory)).expanduser()
+    if not target.is_dir():
+        return [], False
+    files: List[str] = []
+    truncated = False
+    for root, dirs, names in os.walk(str(target)):
+        dirs.sort()
+        for name in sorted(names):
+            if not is_video_file(name):
+                continue
+            if exclude_suffix and is_transcoded_output(name, exclude_suffix):
+                continue
+            if len(files) >= limit:
+                truncated = True
+                break
+            files.append(str(Path(root) / name))
+        if truncated:
+            break
+    return files, truncated
+
+
+def expand_video_sources(
+    paths: Any,
+    allowed_roots: Iterable[str],
+    *,
+    limit: int = MAX_BATCH_JOBS,
+    exclude_suffix: str = "",
+) -> Tuple[List[str], List[Dict[str, str]], bool]:
+    """把用户输入的视频文件/目录展开成视频文件列表。
+
+    目录会递归扫描其中的视频文件；目录与目录内文件同时选择、或同一文件通过不同
+    路径重复选择时只保留一次。返回 ``(files, errors, truncated)``：
+
+    - ``errors``：``[{"path": 原始输入, "message": 原因}]``，对应无法处理的输入；
+    - ``truncated``：展开后的视频文件数超过 ``limit``，列表已截断。
+    """
+    roots = [str(root) for root in (allowed_roots or [])]
+    roots_text = "、".join(roots)
+    result: List[str] = []
+    errors: List[Dict[str, str]] = []
+    seen: set = set()
+    truncated = False
+    for raw in normalize_path_list(paths):
+        text = str(raw or "").strip()
+        if not text:
+            errors.append({"path": text, "message": "路径为空"})
+            continue
+        source = Path(text).expanduser()
+        if not source.is_absolute():
+            errors.append({"path": text, "message": f"路径必须是绝对路径：{text}"})
+            continue
+        if not path_within_roots(str(source), roots):
+            errors.append(
+                {"path": text, "message": f"路径不在允许的根目录内（{roots_text}）：{source}"}
+            )
+            continue
+        if not source.exists():
+            errors.append({"path": text, "message": f"路径不存在：{source}"})
+            continue
+        if source.is_dir():
+            candidates, directory_truncated = collect_video_files(
+                str(source), exclude_suffix=exclude_suffix, limit=limit
+            )
+            truncated = truncated or directory_truncated
+            if not candidates and not directory_truncated:
+                errors.append({"path": text, "message": f"目录内没有找到视频文件：{source}"})
+                continue
+        elif source.is_file():
+            if not is_video_file(source.name):
+                errors.append(
+                    {"path": text, "message": f"不是常见的视频文件：{source.name}"}
+                )
+                continue
+            candidates = [str(source)]
+        else:
+            errors.append({"path": text, "message": f"既不是文件也不是目录：{source}"})
+            continue
+        for candidate in candidates:
+            key = _source_key(candidate)
+            if key in seen:
+                continue
+            if len(result) >= limit:
+                truncated = True
+                break
+            seen.add(key)
+            result.append(candidate)
+        if truncated and len(result) >= limit:
+            break
+    return result, errors, truncated
 
 
 def ensure_directory(path: Path, allowed_roots: Iterable[str]) -> Tuple[bool, str]:

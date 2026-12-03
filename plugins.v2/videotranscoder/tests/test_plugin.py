@@ -101,7 +101,7 @@ class MetadataTest(unittest.TestCase):
         self.assertTrue(VideoTranscoder.plugin_version)
         self.assertEqual(VideoTranscoder.plugin_config_prefix, "videotranscoder_")
         self.assertTrue(VideoTranscoder.plugin_icon.endswith(".png"))
-        self.assertEqual(VideoTranscoder.plugin_author, "TimoYoung")
+        self.assertEqual(VideoTranscoder.plugin_author, "zongren")
         self.assertEqual(VideoTranscoder.auth_level, 1)
         self.assertTrue(VideoTranscoder.__doc__)
 
@@ -134,6 +134,7 @@ class FormTest(unittest.TestCase):
             "hw_decode",
             "default_container",
             "default_codec",
+            "default_video_mode",
             "default_resolution",
             "default_fps",
             "default_audio_codec",
@@ -147,12 +148,17 @@ class FormTest(unittest.TestCase):
         self.assertIn("enabled", model)
         self.assertEqual(model["default_codec"], "hevc")
         self.assertEqual(model["default_container"], "mkv")
+        self.assertEqual(model["default_video_mode"], "encode")
         self.assertFalse(model["remove_source"])
         self.assertEqual(model["allowed_roots"], ["/medias"])
 
         codec_select = find_form_node(form, "default_codec")
         values = {item["value"] for item in codec_select["props"]["items"]}
         self.assertEqual(values, {"h264", "hevc", "av1", "vp9"})
+
+        video_mode_select = find_form_node(form, "default_video_mode")
+        values = {item["value"] for item in video_mode_select["props"]["items"]}
+        self.assertEqual(values, {"encode", "copy"})
 
         acceleration_select = find_form_node(form, "acceleration")
         values = {item["value"] for item in acceleration_select["props"]["items"]}
@@ -161,11 +167,17 @@ class FormTest(unittest.TestCase):
     def test_form_reflects_stored_config(self):
         plugin = VideoTranscoder()
         plugin._config = plugin_module.PluginConfig.from_dict(
-            {"enabled": True, "default_codec": "av1", "remove_source": True}
+            {
+                "enabled": True,
+                "default_codec": "av1",
+                "default_video_mode": "copy",
+                "remove_source": True,
+            }
         )
         _, model = plugin.get_form()
         self.assertTrue(model["enabled"])
         self.assertEqual(model["default_codec"], "av1")
+        self.assertEqual(model["default_video_mode"], "copy")
         self.assertTrue(model["remove_source"])
 
 

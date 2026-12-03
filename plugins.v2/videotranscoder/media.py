@@ -18,6 +18,9 @@ from typing import Any, Dict, List, Optional, Tuple
 # 可安全复制到 MP4 的音频编码；其余在 MP4 目标下需要转码
 MP4_SAFE_AUDIO_CODECS = frozenset({"aac", "ac3", "eac3", "mp3", "alac"})
 
+# 可安全复制到 MP4 的视频编码；复制视频流时用于提示容器兼容性
+MP4_SAFE_VIDEO_CODECS = frozenset({"h264", "hevc", "av1", "mpeg4", "mjpeg"})
+
 TEXT_SUBTITLE_CODECS = frozenset(
     {"subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text", "ttml", "vtt"}
 )

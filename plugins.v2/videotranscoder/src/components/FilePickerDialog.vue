@@ -13,8 +13,8 @@ import {
 
 /**
  * 文件管理器风格的选择弹窗：
- * 通过 /storage/list 浏览服务端目录，勾选视频文件后回填到任务路径。
- * 只允许选择文件（转码任务不支持整目录）。
+ * 通过 /storage/list 浏览服务端目录，可勾选视频文件或整个文件夹后回填到任务路径。
+ * 选择文件夹时由后端递归展开其中的视频文件；也可以直接添加当前文件夹。
  */
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
@@ -131,7 +131,6 @@ function enterEntry(item) {
 }
 
 function toggleEntry(item) {
-  if (item?.type === 'dir') return
   const path = itemPath(item)
   if (!path) return
   const index = selected.value.indexOf(path)
@@ -145,7 +144,6 @@ function isSelected(item) {
 
 function selectVisible() {
   for (const item of visibleEntries.value) {
-    if (item.type === 'dir') continue
     const path = itemPath(item)
     if (path && !selected.value.includes(path)) selected.value.push(path)
   }
@@ -158,6 +156,13 @@ function clearSelection() {
 function confirmSelection() {
   if (!selected.value.length) return
   emit('confirm', selected.value.slice())
+  close()
+}
+
+function addCurrentFolder() {
+  const path = String(cwd.value || '').trim()
+  if (!path) return
+  emit('confirm', [path])
   close()
 }
 
@@ -194,7 +199,7 @@ onMounted(updateSmallScreen)
   >
     <VCard class="vt-file-picker">
       <VToolbar color="primary" density="comfortable">
-        <VToolbarTitle>从文件管理器选择视频</VToolbarTitle>
+        <VToolbarTitle>选择视频文件或文件夹</VToolbarTitle>
         <VSpacer />
         <VBtn icon="mdi-close" variant="text" @click="close" />
       </VToolbar>
@@ -255,6 +260,7 @@ onMounted(updateSmallScreen)
             class="vt-keyword"
           />
           <VSwitch v-model="videoOnly" label="仅显示视频文件" density="compact" hide-details color="primary" />
+          <span class="text-caption text-medium-emphasis">文件夹会递归扫描其中的视频</span>
         </div>
 
         <VAlert v-if="error" type="warning" variant="tonal" density="compact" class="mt-2" :text="error" />
@@ -280,13 +286,11 @@ onMounted(updateSmallScreen)
             <tr v-for="item in visibleEntries" :key="itemPath(item)">
               <td>
                 <VCheckbox
-                  v-if="item.type !== 'dir'"
                   :model-value="isSelected(item)"
                   density="compact"
                   hide-details
                   @update:model-value="toggleEntry(item)"
                 />
-                <VIcon v-else size="18" icon="mdi-folder-outline" class="text-medium-emphasis" />
               </td>
               <td>
                 <div class="vt-entry-name" @click="item.type === 'dir' ? enterEntry(item) : toggleEntry(item)">
@@ -296,6 +300,9 @@ onMounted(updateSmallScreen)
                     :color="item.type === 'dir' ? 'warning' : 'primary'"
                   />
                   <span class="text-body-2">{{ item.name }}</span>
+                  <VChip v-if="item.type === 'dir'" size="x-small" variant="tonal" color="warning">
+                    递归
+                  </VChip>
                   <VBtn
                     v-if="item.type === 'dir'"
                     size="x-small"
@@ -319,6 +326,9 @@ onMounted(updateSmallScreen)
         <VBtn variant="text" size="small" @click="selectVisible">全选本页</VBtn>
         <VBtn variant="text" size="small" :disabled="!selectedCount" @click="clearSelection">清空</VBtn>
         <VSpacer />
+        <VBtn variant="text" prepend-icon="mdi-folder-plus-outline" @click="addCurrentFolder">
+          添加当前文件夹
+        </VBtn>
         <VBtn variant="text" @click="close">取消</VBtn>
         <VBtn color="primary" prepend-icon="mdi-check" :disabled="!selectedCount" @click="confirmSelection">
           添加所选

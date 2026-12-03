@@ -27,7 +27,8 @@ class VideoTranscoder(_PluginBase):
     plugin_name = "视频转码"
     # 插件描述
     plugin_desc = (
-        "将指定视频转码/压缩到目标编码、分辨率、帧率与质量；"
+        "将指定视频转码/压缩到目标编码、分辨率、帧率与质量；支持选择文件或文件夹"
+        "（文件夹递归处理），也可复制原视频流只转码音频/字幕。"
         "优先使用 NVIDIA NVENC/NVDEC，显卡不支持的编码自动回退 CPU。"
     )
     # 插件图标
@@ -35,11 +36,11 @@ class VideoTranscoder(_PluginBase):
     # 主题色（NVIDIA 绿）
     plugin_color = "#76B900"
     # 插件版本
-    plugin_version = "1.0.1"
+    plugin_version = "1.1.1"
     # 插件作者
-    plugin_author = "TimoYoung"
+    plugin_author = "zongren"
     # 作者主页
-    author_url = "https://github.com/TimoYoung/MoviePilot-Plugins"
+    author_url = "https://github.com/zongren/MoviePilot-Plugins"
     # 插件配置项ID前缀
     plugin_config_prefix = "videotranscoder_"
     # 加载顺序
@@ -250,6 +251,44 @@ class VideoTranscoder(_PluginBase):
                     {
                         "component": "VDivider",
                         "props": {"class": "my-4"},
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VSelect",
+                                        "props": {
+                                            "model": "default_video_mode",
+                                            "label": "默认视频处理",
+                                            "items": [
+                                                {"title": "重新编码视频", "value": "encode"},
+                                                {"title": "复制原视频流（不重新编码）", "value": "copy"},
+                                            ],
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 9},
+                                "content": [
+                                    {
+                                        "component": "VAlert",
+                                        "props": {
+                                            "type": "info",
+                                            "variant": "tonal",
+                                            "density": "compact",
+                                            "class": "mb-3",
+                                        },
+                                        "text": "“复制原视频流”适合只转码音频/字幕或更换容器：视频流原样复制、不重新编码，分辨率/帧率/位深/HDR/编码器等设置不会生效。",
+                                    }
+                                ],
+                            },
+                        ],
                     },
                     {
                         "component": "VRow",

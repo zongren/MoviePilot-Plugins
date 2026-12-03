@@ -17,21 +17,23 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 try:  # 作为插件包导入
     from .config import (
         CODEC_LABELS,
+        QUALITY_DEFAULTS,
         JobOptions,
         PluginConfig,
         filter_expression_fps,
     )
     from .hardware import Capabilities
-    from .media import MP4_SAFE_AUDIO_CODECS, MediaInfo
+    from .media import MP4_SAFE_AUDIO_CODECS, MP4_SAFE_VIDEO_CODECS, MediaInfo
 except ImportError:  # 单元测试直接以顶层模块导入
     from config import (  # type: ignore
         CODEC_LABELS,
+        QUALITY_DEFAULTS,
         JobOptions,
         PluginConfig,
         filter_expression_fps,
     )
     from hardware import Capabilities  # type: ignore
-    from media import MP4_SAFE_AUDIO_CODECS, MediaInfo  # type: ignore
+    from media import MP4_SAFE_AUDIO_CODECS, MP4_SAFE_VIDEO_CODECS, MediaInfo  # type: ignore
 
 
 class PlanError(Exception):
@@ -76,8 +78,10 @@ class EncodePlan:
 
     container: str = "mkv"
     codec: str = "hevc"
+    video_mode: str = "encode"  # encode / copy
+    source_codec: str = ""  # 复制视频流时的源编码，仅用于展示
     encoder: str = ""
-    encoder_kind: str = "cpu"  # cpu / nvenc
+    encoder_kind: str = "cpu"  # cpu / nvenc / copy
     hw_decode: bool = False
     bit_depth: int = 8
     pix_fmt: Optional[str] = None
@@ -98,18 +102,35 @@ class EncodePlan:
     attempt_label: str = ""
 
     @property
+    def copy_video(self) -> bool:
+        return self.video_mode == "copy"
+
+    @property
+    def codec_label(self) -> str:
+        if self.copy_video:
+            return "复制原视频流"
+        return CODEC_LABELS.get(self.codec, self.codec)
+
+    @property
     def encoder_label(self) -> str:
+        if self.copy_video:
+            return "复制原视频流（不重新编码）"
         return ENCODER_LABELS.get(self.encoder, self.encoder or "未知编码器")
 
     @property
     def hw_decode_label(self) -> str:
+        if self.copy_video:
+            return "无需视频解码"
         return "NVDEC（自动，失败回退）" if self.hw_decode else "CPU 解码"
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "container": self.container,
             "codec": self.codec,
-            "codec_label": CODEC_LABELS.get(self.codec, self.codec),
+            "codec_label": self.codec_label,
+            "video_mode": self.video_mode,
+            "copy_video": self.copy_video,
+            "source_codec": self.source_codec,
             "encoder": self.encoder,
             "encoder_kind": self.encoder_kind,
             "encoder_label": self.encoder_label,
@@ -130,6 +151,10 @@ class EncodePlan:
         }
 
     def summary(self) -> str:
+        if self.copy_video:
+            source = str(self.source_codec or "").strip()
+            stream = f"复制原视频流（{source.upper()}）" if source else "复制原视频流"
+            return " / ".join([self.container.upper(), stream, f"{self.bit_depth}-bit"])
         parts = [
             self.container.upper(),
             CODEC_LABELS.get(self.codec, self.codec),
@@ -392,6 +417,37 @@ def _subtitle_plan(
     return "copy", "mov_text", [item.index for item in text_items], False, warnings
 
 
+def _copy_video_notes(media: MediaInfo, options: JobOptions) -> List[str]:
+    """复制视频流时提示不会生效的编码参数与容器兼容性。"""
+    warnings: List[str] = []
+    ignored: List[str] = []
+    if options.resolution != "keep":
+        ignored.append("分辨率")
+    if options.fps != "keep":
+        ignored.append("帧率")
+    if options.pixel_format != "auto":
+        ignored.append("位深")
+    if options.hdr == "tonemap":
+        ignored.append("HDR→SDR 色调映射")
+    default_quality = QUALITY_DEFAULTS.get(options.codec, 23)
+    if (
+        options.quality_mode != "crf"
+        or options.quality != default_quality
+        or options.preset != "medium"
+    ):
+        ignored.append("质量/码率与速度预设")
+    if ignored:
+        warnings.append(f"已选择复制视频流，以下设置不会生效：{'、'.join(ignored)}")
+    if options.container == "mp4":
+        codec = str(media.video.codec if media.video else "").lower()
+        if codec and codec not in MP4_SAFE_VIDEO_CODECS:
+            warnings.append(
+                f"MP4 容器复制 {CODEC_LABELS.get(codec, codec)} 视频流的兼容性较差，"
+                "建议改用 MKV 容器"
+            )
+    return warnings
+
+
 def build_plan(
     media: MediaInfo,
     options: JobOptions,
@@ -412,49 +468,104 @@ def build_plan(
         raise PlanError("；".join(errors))
 
     warnings: List[str] = []
-    tonemap, tonemap_warnings = _tonemap_enabled(media, options)
-    warnings.extend(tonemap_warnings)
-    if tonemap:
-        missing = [name for name in ("zscale", "tonemap", "format") if not caps.has_filter(name)]
-        if missing:
-            raise PlanError(
-                f"当前 ffmpeg 缺少 HDR→SDR 所需的滤镜（{'、'.join(missing)}），请改用保留 HDR 或更换 ffmpeg"
-            )
+    copy_video = options.video_mode == "copy"
 
-    if tonemap:
-        target_depth = 8
-        if options.pixel_format == "10bit":
-            warnings.append("HDR 转 SDR 输出为 8-bit，已忽略 10-bit 选项")
+    if copy_video:
+        # 复制视频流：不做编码决策，也不解码/缩放/色调映射，只按音频、字幕与容器封装
+        warnings.extend(_copy_video_notes(media, options))
+        target_depth = media.bit_depth
+        encoder = "copy"
+        encoder_kind = "copy"
+        fallback_reason = ""
+        hw_decode = False
+        filters: List[str] = []
+        quality_args: List[str] = []
+        preset_args: List[str] = []
+        pix_fmt: Optional[str] = None
+        color_args: List[str] = []
     else:
-        target_depth, depth_warnings = _target_bit_depth(media, options)
-        warnings.extend(depth_warnings)
+        tonemap, tonemap_warnings = _tonemap_enabled(media, options)
+        warnings.extend(tonemap_warnings)
+        if tonemap:
+            missing = [name for name in ("zscale", "tonemap", "format") if not caps.has_filter(name)]
+            if missing:
+                raise PlanError(
+                    f"当前 ffmpeg 缺少 HDR→SDR 所需的滤镜（{'、'.join(missing)}），请改用保留 HDR 或更换 ffmpeg"
+                )
 
-    encoder, encoder_kind, fallback_reason, encoder_warnings = _choose_encoder(
-        media, options, caps, target_depth, force_cpu
-    )
-    warnings.extend(encoder_warnings)
+        if tonemap:
+            target_depth = 8
+            if options.pixel_format == "10bit":
+                warnings.append("HDR 转 SDR 输出为 8-bit，已忽略 10-bit 选项")
+        else:
+            target_depth, depth_warnings = _target_bit_depth(media, options)
+            warnings.extend(depth_warnings)
 
-    if options.hw_decode == "cpu":
-        hw_decode = False
-    elif force_software_decode:
-        hw_decode = False
-        if not force_cpu:
-            warnings.append("已关闭 NVDEC 硬件解码，改用 CPU 解码")
-    elif "cuda" in caps.hwaccels:
-        hw_decode = True
-    else:
-        hw_decode = False
+        encoder, encoder_kind, fallback_reason, encoder_warnings = _choose_encoder(
+            media, options, caps, target_depth, force_cpu
+        )
+        warnings.extend(encoder_warnings)
 
-    filters: List[str] = []
-    if tonemap:
-        filters.extend(HDR_TONEMAP_CHAIN)
-        warnings.append("HDR→SDR 色调映射在 CPU 上执行，速度会明显慢于纯硬件流程")
-    scale = _scale_filter(media, options)
-    if scale:
-        filters.append(scale)
-    fps_filter = _fps_filter(options)
-    if fps_filter:
-        filters.append(fps_filter)
+        if options.hw_decode == "cpu":
+            hw_decode = False
+        elif force_software_decode:
+            hw_decode = False
+            if not force_cpu:
+                warnings.append("已关闭 NVDEC 硬件解码，改用 CPU 解码")
+        elif "cuda" in caps.hwaccels:
+            hw_decode = True
+        else:
+            hw_decode = False
+
+        filters = []
+        if tonemap:
+            filters.extend(HDR_TONEMAP_CHAIN)
+            warnings.append("HDR→SDR 色调映射在 CPU 上执行，速度会明显慢于纯硬件流程")
+        scale = _scale_filter(media, options)
+        if scale:
+            filters.append(scale)
+        fps_filter = _fps_filter(options)
+        if fps_filter:
+            filters.append(fps_filter)
+
+        pix_fmt = _video_pix_fmt(encoder, options.codec, target_depth)
+        if encoder_kind == "nvenc":
+            quality_args = _nvenc_quality_args(options.quality_mode, options.quality)
+            preset_args = _preset_args(encoder, options.preset)
+            if target_depth >= 10 and encoder == "hevc_nvenc":
+                preset_args += ["-profile:v", "main10"]
+            elif encoder == "hevc_nvenc":
+                preset_args += ["-profile:v", "main"]
+            elif encoder == "h264_nvenc":
+                preset_args += ["-profile:v", "high"]
+        else:
+            quality_args = _cpu_quality_args(encoder, options.quality_mode, options.quality)
+            preset_args = _preset_args(encoder, options.preset)
+            if encoder == "libx265":
+                preset_args += ["-x265-params", "log-level=error"]
+
+        color_args: List[str] = []
+        if tonemap:
+            color_args = [
+                "-color_primaries", "bt709",
+                "-color_trc", "bt709",
+                "-colorspace", "bt709",
+            ]
+        elif media.hdr and target_depth >= 10:
+            video = media.video
+            if video.color_primaries and video.color_primaries not in {"unknown", "reserved"}:
+                color_args += ["-color_primaries", video.color_primaries]
+            if video.color_transfer and video.color_transfer not in {"unknown", "reserved"}:
+                color_args += ["-color_trc", video.color_transfer]
+            if video.color_space and video.color_space not in {"unknown", "reserved"}:
+                color_args += ["-colorspace", video.color_space]
+
+        if options.codec == "h264" and media.hdr:
+            warnings.append("H.264 不支持 HDR，输出会丢失 HDR 信息；HDR 内容建议使用 HEVC/AV1")
+        if media.dolby_vision:
+            warnings.append("Dolby Vision 动态元数据无法通过普通重编码保留")
+        if media.video.rotation:
+            warnings.append("检测到旋转元数据，转码时会自动应用旋转并清除旋转标记")
 
     audio_codec, audio_mode, audio_args, audio_warnings = _audio_plan(media, options)
     warnings.extend(audio_warnings)
@@ -463,48 +574,11 @@ def build_plan(
     )
     warnings.extend(subtitle_warnings)
 
-    pix_fmt = _video_pix_fmt(encoder, options.codec, target_depth)
-    if encoder_kind == "nvenc":
-        quality_args = _nvenc_quality_args(options.quality_mode, options.quality)
-        preset_args = _preset_args(encoder, options.preset)
-        if target_depth >= 10 and encoder == "hevc_nvenc":
-            preset_args += ["-profile:v", "main10"]
-        elif encoder == "hevc_nvenc":
-            preset_args += ["-profile:v", "main"]
-        elif encoder == "h264_nvenc":
-            preset_args += ["-profile:v", "high"]
-    else:
-        quality_args = _cpu_quality_args(encoder, options.quality_mode, options.quality)
-        preset_args = _preset_args(encoder, options.preset)
-        if encoder == "libx265":
-            preset_args += ["-x265-params", "log-level=error"]
-
-    color_args: List[str] = []
-    if tonemap:
-        color_args = [
-            "-color_primaries", "bt709",
-            "-color_trc", "bt709",
-            "-colorspace", "bt709",
-        ]
-    elif media.hdr and target_depth >= 10:
-        video = media.video
-        if video.color_primaries and video.color_primaries not in {"unknown", "reserved"}:
-            color_args += ["-color_primaries", video.color_primaries]
-        if video.color_transfer and video.color_transfer not in {"unknown", "reserved"}:
-            color_args += ["-color_trc", video.color_transfer]
-        if video.color_space and video.color_space not in {"unknown", "reserved"}:
-            color_args += ["-colorspace", video.color_space]
-
-    if options.codec == "h264" and media.hdr:
-        warnings.append("H.264 不支持 HDR，输出会丢失 HDR 信息；HDR 内容建议使用 HEVC/AV1")
-    if media.dolby_vision:
-        warnings.append("Dolby Vision 动态元数据无法通过普通重编码保留")
-    if media.video.rotation:
-        warnings.append("检测到旋转元数据，转码时会自动应用旋转并清除旋转标记")
-
     return EncodePlan(
         container=options.container,
         codec=options.codec,
+        video_mode=options.video_mode,
+        source_codec=str(media.video.codec or ""),
         encoder=encoder,
         encoder_kind=encoder_kind,
         hw_decode=hw_decode,
@@ -617,18 +691,22 @@ def build_command(
         command.extend(["-map", "0:t?", "-c:t", "copy"])
 
     command.extend(["-map_metadata", "0", "-map_chapters", "0"])
-    if media.video and media.video.rotation:
+    # 复制视频流时保留源旋转标记；重新编码时才应用旋转并清除标记
+    if not plan.copy_video and media.video and media.video.rotation:
         command.extend(["-metadata:s:v:0", "rotate=0"])
 
     if plan.video_filters:
         command.extend(["-vf", ",".join(plan.video_filters)])
 
-    command.extend(["-c:v", plan.encoder])
-    command.extend(plan.quality_args)
-    command.extend(plan.preset_args)
-    if plan.pix_fmt:
-        command.extend(["-pix_fmt", plan.pix_fmt])
-    command.extend(plan.color_args)
+    if plan.copy_video:
+        command.extend(["-c:v", "copy"])
+    else:
+        command.extend(["-c:v", plan.encoder])
+        command.extend(plan.quality_args)
+        command.extend(plan.preset_args)
+        if plan.pix_fmt:
+            command.extend(["-pix_fmt", plan.pix_fmt])
+        command.extend(plan.color_args)
 
     command.extend(["-max_muxing_queue_size", "4096"])
     if plan.container == "mp4":
