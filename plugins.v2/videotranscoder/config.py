@@ -640,19 +640,36 @@ def _source_key(path: str) -> Tuple[str, str]:
     )
 
 
-def is_transcoded_output(name: str, suffix: str) -> bool:
-    """判断文件名是否像插件自己生成的转码输出（如 ``movie.transcoded.mkv``）。"""
+def transcoded_output_base(name: str, suffix: str) -> Optional[str]:
+    """如果文件名是插件生成的转码输出，返回对应的原始文件主干，否则返回 ``None``。
+
+    例如后缀为 ``.transcoded`` 时：
+
+    - ``movie.transcoded.mkv`` → ``movie``
+    - ``movie.transcoded (2).mkv`` → ``movie``（重名时自动追加的序号）
+    """
     text = sanitize_suffix(suffix)
     if not text:
-        return False
+        return None
     stem = Path(str(name or "")).stem
-    if not stem.endswith(text):
-        # 兼容重名时自动追加的序号：movie.transcoded (2).mkv
-        base, separator, tail = stem.rpartition(" (")
-        if not separator or not tail.endswith(")") or not tail[:-1].isdigit():
-            return False
-        stem = base
-    return bool(stem) and stem.endswith(text)
+    if stem.endswith(text):
+        base = stem[: -len(text)]
+        return base or None
+    # 兼容重名时自动追加的序号：movie.transcoded (2).mkv
+    base, separator, tail = stem.rpartition(" (")
+    if (
+        separator
+        and tail.endswith(")")
+        and tail[:-1].isdigit()
+        and base.endswith(text)
+    ):
+        return base[: -len(text)] or None
+    return None
+
+
+def is_transcoded_output(name: str, suffix: str) -> bool:
+    """判断文件名是否像插件自己生成的转码输出（如 ``movie.transcoded.mkv``）。"""
+    return transcoded_output_base(name, suffix) is not None
 
 
 def collect_video_files(
@@ -664,8 +681,11 @@ def collect_video_files(
     """递归收集目录内的视频文件。
 
     返回 ``(files, truncated)``；``truncated`` 表示视频数量超过 ``limit`` 被截断。
-    结果按路径排序以保证稳定的队列顺序；``exclude_suffix`` 用于跳过插件生成的
-    转码输出，避免对 ``*.transcoded.mkv`` 这类文件重复转码。
+    结果按路径排序以保证稳定的队列顺序。
+
+    ``exclude_suffix`` 用于避免对插件生成的转码输出重复转码，但只在**同目录内
+    仍存在原片**时跳过该输出：原片已被删除（例如开启了“成功后删除源文件”）时，
+    ``*.transcoded.mkv`` 就是当前唯一的媒体文件，应作为普通视频参与转码。
     """
     target = Path(str(directory)).expanduser()
     if not target.is_dir():
@@ -674,11 +694,19 @@ def collect_video_files(
     truncated = False
     for root, dirs, names in os.walk(str(target)):
         dirs.sort()
-        for name in sorted(names):
-            if not is_video_file(name):
-                continue
-            if exclude_suffix and is_transcoded_output(name, exclude_suffix):
-                continue
+        video_names = sorted(name for name in names if is_video_file(name))
+        source_stems = set()
+        if exclude_suffix:
+            source_stems = {
+                Path(name).stem
+                for name in video_names
+                if transcoded_output_base(name, exclude_suffix) is None
+            }
+        for name in video_names:
+            if exclude_suffix:
+                output_base = transcoded_output_base(name, exclude_suffix)
+                if output_base and output_base in source_stems:
+                    continue
             if len(files) >= limit:
                 truncated = True
                 break

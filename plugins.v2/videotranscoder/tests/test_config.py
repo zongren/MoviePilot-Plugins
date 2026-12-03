@@ -25,6 +25,7 @@ from config import (  # noqa: E402
     filter_expression_fps,
     is_transcoded_output,
     is_video_file,
+    transcoded_output_base,
     normalize_path_list,
     parse_fps,
     path_within_roots,
@@ -352,6 +353,10 @@ class FolderExpansionTest(unittest.TestCase):
         self.assertTrue(is_transcoded_output("movie.transcoded (2).mkv", ".transcoded"))
         self.assertFalse(is_transcoded_output("movie.mkv", ".transcoded"))
         self.assertFalse(is_transcoded_output("movie.transcoded.mkv", ""))
+        self.assertEqual(transcoded_output_base("movie.transcoded.mkv", ".transcoded"), "movie")
+        self.assertEqual(transcoded_output_base("movie.transcoded (2).mkv", ".transcoded"), "movie")
+        self.assertIsNone(transcoded_output_base("movie.mkv", ".transcoded"))
+        self.assertIsNone(transcoded_output_base(".transcoded.mkv", ".transcoded"))
 
     def test_collect_video_files_is_recursive_and_sorted(self):
         files, truncated = collect_video_files(str(self.library), limit=MAX_BATCH_JOBS)
@@ -420,6 +425,50 @@ class FolderExpansionTest(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(len(files), 2)
         self.assertTrue(truncated)
+
+
+    def test_output_is_collected_when_source_is_gone(self):
+        folder = self.root / "only-output"
+        folder.mkdir()
+        (folder / "movie.transcoded.mkv").write_bytes(b"x")
+        (folder / "episode.transcoded (2).mkv").write_bytes(b"x")
+        files, truncated = collect_video_files(str(folder), exclude_suffix=".transcoded")
+        self.assertFalse(truncated)
+        self.assertEqual(
+            [pathlib.Path(item).name for item in files],
+            ["episode.transcoded (2).mkv", "movie.transcoded.mkv"],
+        )
+        files, errors, _ = expand_video_sources(
+            [str(folder)], [str(self.root)], exclude_suffix=".transcoded"
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(len(files), 2)
+
+    def test_output_is_skipped_when_source_exists(self):
+        folder = self.root / "with-source"
+        folder.mkdir()
+        (folder / "movie.mkv").write_bytes(b"x")
+        (folder / "movie.transcoded.mkv").write_bytes(b"x")
+        (folder / "episode.mp4").write_bytes(b"x")
+        (folder / "episode.transcoded (2).mkv").write_bytes(b"x")
+        files, _ = collect_video_files(str(folder), exclude_suffix=".transcoded")
+        self.assertEqual(
+            [pathlib.Path(item).name for item in files],
+            ["episode.mp4", "movie.mkv"],
+        )
+
+    def test_output_only_folder_expands_without_error(self):
+        folder = self.root / "outputs-only"
+        folder.mkdir()
+        (folder / "a.transcoded.mkv").write_bytes(b"x")
+        (folder / "b.transcoded.mp4").write_bytes(b"x")
+        files, errors, truncated = expand_video_sources(
+            [str(folder)], [str(self.root)], exclude_suffix=".transcoded"
+        )
+        self.assertEqual(errors, [])
+        self.assertFalse(truncated)
+        self.assertEqual(sorted(pathlib.Path(item).name for item in files),
+                         ["a.transcoded.mkv", "b.transcoded.mp4"])
 
 
 if __name__ == "__main__":
