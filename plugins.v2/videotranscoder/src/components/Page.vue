@@ -199,6 +199,12 @@ const pickerInitialPath = computed(() => {
 
 const providerEnabled = computed(() => queue.enabled !== false)
 const copyVideo = computed(() => options.video_mode === 'copy')
+// 文件名后缀为空 + 成功后删除源文件 + 同目录 = 原地替换源文件（同名）
+const inplaceReplace = computed(() => (
+  options.remove_source
+  && options.output_mode === 'sibling'
+  && !String(options.filename_suffix || '').trim()
+))
 const canSubmit = computed(() => providerEnabled.value && paths.value.length > 0 && !submitting.value)
 const hasRunningJobs = computed(() => jobs.value.some(job => ['queued', 'running'].includes(job.status)))
 const selectedResolutionNeedsWidth = computed(() => options.resolution === 'custom')
@@ -1020,7 +1026,17 @@ onBeforeUnmount(() => {
                   variant="tonal"
                   density="compact"
                   class="mt-2"
-                  text="将在输出文件通过 ffprobe 校验后删除源文件；此操作不可恢复，请确认已备份原片。"
+                  :text="inplaceReplace
+                    ? '文件名后缀为空：输出会先写入临时文件，ffprobe 校验通过后原地替换源文件（文件名不变）；失败或取消会保留原片。'
+                    : '将在输出文件通过 ffprobe 校验后删除源文件；此操作不可恢复，请确认已备份原片。'"
+                />
+                <VAlert
+                  v-if="!options.filename_suffix && !options.remove_source && options.output_mode === 'sibling'"
+                  type="warning"
+                  variant="tonal"
+                  density="compact"
+                  class="mt-2"
+                  text="同目录输出时文件名后缀不能为空。如需保持文件名不变，请开启“成功后删除源文件”以原地替换源文件。"
                 />
               </VExpansionPanelText>
             </VExpansionPanel>

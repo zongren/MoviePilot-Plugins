@@ -893,9 +893,10 @@ class TranscodeManager:
                     error = f"输出校验失败：{verify_error}"
 
             if ok:
-                # 防止并发任务抢占同一目标文件
+                # 防止并发任务抢占同一目标文件；原地替换时目标就是源文件，无需改名
                 final_dest = dest
-                if final_dest.exists() and not options.overwrite_existing:
+                inplace_replace = os.path.realpath(str(final_dest)) == os.path.realpath(source)
+                if not inplace_replace and final_dest.exists() and not options.overwrite_existing:
                     new_dest, new_error = build_output_path(
                         source, options, config, reserved=[]
                     )

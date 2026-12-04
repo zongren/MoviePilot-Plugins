@@ -388,8 +388,11 @@ class JobOptions:
                 errors.append("输出到指定目录时必须填写输出目录")
             elif not os.path.isabs(self.output_dir):
                 errors.append("输出目录必须是绝对路径")
-        elif not self.filename_suffix:
-            errors.append("同目录输出时文件名后缀不能为空（否则会覆盖源文件）")
+        elif not self.filename_suffix and not self.remove_source:
+            errors.append(
+                "同目录输出时文件名后缀不能为空（会覆盖源文件）；"
+                "如需原地替换源文件，请同时开启“成功后删除源文件”"
+            )
         if not self.filename_suffix and self.output_mode == "directory" and not self.output_dir:
             errors.append("文件名后缀为空时必须指定不同的输出目录")
         if any(char in self.filename_suffix for char in ("/", "\\", "\x00")):
@@ -517,7 +520,12 @@ class PluginConfig:
             keep_history=_as_int(data.get("keep_history"), 100, 10, 1000),
             allowed_roots=_as_str_list(data.get("allowed_roots")) or ["/medias"],
         )
-        if not config.filename_suffix:
+        if (
+            not config.filename_suffix
+            and config.output_mode == "sibling"
+            and not config.remove_source
+        ):
+            # 同目录输出必须有后缀；只有开启“成功后删除源文件”才允许空后缀（原地替换）
             config.filename_suffix = ".transcoded"
         return config
 
@@ -817,30 +825,46 @@ def build_output_path(
     config: PluginConfig,
     reserved: Optional[Iterable[str]] = None,
 ) -> Tuple[Optional[Path], Optional[str]]:
-    """计算不覆盖源文件的输出路径；重名时追加 `` (2)`` 等序号。"""
+    """计算输出路径；重名时追加 `` (2)`` 等序号。
+
+    文件名后缀为空且开启“成功后删除源文件”时表示**原地替换源文件**：
+    输出名与源文件同名，流程会先写临时文件、校验通过后再原子替换源文件。
+    """
     source_path = Path(source).expanduser()
-    if options.output_mode == "sibling" and not sanitize_suffix(options.filename_suffix):
-        return None, "同目录输出时文件名后缀不能为空（否则会覆盖源文件）"
+    source_real = os.path.realpath(str(source_path))
+    suffix = sanitize_suffix(options.filename_suffix)
+    if options.output_mode == "sibling" and not suffix and not options.remove_source:
+        return None, (
+            "同目录输出时文件名后缀不能为空（会覆盖源文件）；"
+            "如需原地替换源文件，请同时开启“成功后删除源文件”"
+        )
     directory = output_directory(str(source_path), options)
     if not directory.is_absolute():
         return None, f"输出目录必须是绝对路径：{directory}"
     if not path_within_roots(str(directory), config.effective_allowed_roots):
         roots = "、".join(config.effective_allowed_roots)
         return None, f"输出目录不在允许的根目录内（{roots}）：{directory}"
-    suffix = sanitize_suffix(options.filename_suffix)
     extension = options.container
     base = f"{source_path.stem}{suffix}"
     candidate = directory / f"{base}.{extension}"
+    same_as_source = False
     try:
-        if os.path.realpath(str(candidate)) == os.path.realpath(str(source_path)):
-            return None, "输出文件与源文件相同，请修改文件名后缀或输出目录"
+        same_as_source = os.path.realpath(str(candidate)) == source_real
     except OSError:
         pass
+    if same_as_source and not options.remove_source:
+        return None, "输出文件与源文件相同，请修改文件名后缀或输出目录"
     reserved_set = {str(item) for item in (reserved or []) if item}
 
     def conflicts(path: Path) -> bool:
         if str(path) in reserved_set:
             return True
+        try:
+            if os.path.realpath(str(path)) == source_real:
+                # 原地替换源文件时，源文件本身不是需要避让的重名文件
+                return False
+        except OSError:
+            pass
         if not options.overwrite_existing and path.exists():
             return True
         return False

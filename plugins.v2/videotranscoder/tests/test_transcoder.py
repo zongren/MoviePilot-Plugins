@@ -564,5 +564,74 @@ class ManagerTest(unittest.TestCase):
         self.assertEqual(expected_frame_count(media, JobOptions.from_dict({})), (0, 0.0))
 
 
+    def test_inplace_replace_source_after_success(self):
+        config = self.make_config(
+            acceleration="cpu", output_mode="sibling", output_dir="", filename_suffix=""
+        )
+        manager = self.make_manager(config)
+        self.assertEqual(self.source.read_bytes(), b"source-data")
+        result = manager.add_jobs(
+            [str(self.source)],
+            {
+                "container": "mkv",
+                "codec": "h264",
+                "filename_suffix": "",
+                "remove_source": True,
+            },
+        )
+        self.assertTrue(result["success"], result)
+        self.assertEqual(
+            pathlib.Path(result["created"][0]["dest"]).resolve(), self.source.resolve()
+        )
+        job = self.wait_status({"completed", "failed", "cancelled"})
+        self.assertEqual(job["status"], "completed", job)
+        # 源文件被同名输出原子替换，不产生额外文件
+        self.assertEqual(self.source.read_bytes(), b"fake-encoded-output")
+        leftovers = [
+            item.name
+            for item in self.root.iterdir()
+            if item.is_file() and item.name.startswith("source")
+        ]
+        self.assertEqual(leftovers, ["source.mkv"])
+
+    def test_inplace_replace_failure_keeps_source(self):
+        config = self.make_config(
+            acceleration="cpu", output_mode="sibling", output_dir="", filename_suffix=""
+        )
+        manager = self.make_manager(config)
+        with mock.patch.dict(
+            os.environ,
+            {"FAKE_FFMPEG_STATE": str(self.state_file), "FAKE_FFMPEG_FAILS": "10"},
+        ):
+            result = manager.add_jobs(
+                [str(self.source)],
+                {
+                    "container": "mkv",
+                    "codec": "h264",
+                    "filename_suffix": "",
+                    "remove_source": True,
+                },
+            )
+            self.assertTrue(result["success"], result)
+            job = self.wait_status({"failed"}, timeout=20)
+        self.assertEqual(job["status"], "failed")
+        self.assertEqual(self.source.read_bytes(), b"source-data")
+
+    def test_empty_suffix_without_remove_source_rejected(self):
+        config = self.make_config(acceleration="cpu")
+        manager = self.make_manager(config)
+        result = manager.add_jobs(
+            [str(self.source)],
+            {
+                "container": "mkv",
+                "codec": "h264",
+                "output_mode": "sibling",
+                "filename_suffix": "",
+            },
+        )
+        self.assertFalse(result["success"])
+        self.assertIn("原地替换", result["message"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

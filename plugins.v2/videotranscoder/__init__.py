@@ -36,7 +36,7 @@ class VideoTranscoder(_PluginBase):
     # 主题色（NVIDIA 绿）
     plugin_color = "#76B900"
     # 插件版本
-    plugin_version = "1.1.3"
+    plugin_version = "1.1.4"
     # 插件作者
     plugin_author = "zongren"
     # 作者主页
@@ -613,6 +613,8 @@ class VideoTranscoder(_PluginBase):
                                             "model": "filename_suffix",
                                             "label": "文件名后缀",
                                             "placeholder": ".transcoded",
+                                            "hint": "同目录输出时必须填写；留空并开启“成功后删除源文件”时会先写临时文件、校验通过后原地替换源文件",
+                                            "persistent-hint": True,
                                         },
                                     }
                                 ],

@@ -90,6 +90,15 @@ class PluginConfigTest(unittest.TestCase):
         self.assertEqual(options.quality, 23)  # 超出 HEVC CRF 范围后恢复默认
         self.assertEqual(options.audio_bitrate, 640)
 
+    def test_empty_default_suffix_requires_remove_source(self):
+        # 同目录输出且未开启删除源文件：空后缀回退为默认值
+        config = PluginConfig.from_dict({"filename_suffix": ""})
+        self.assertEqual(config.filename_suffix, ".transcoded")
+        # 开启删除源文件后允许空后缀（管理页默认参数即原地替换）
+        config = PluginConfig.from_dict({"filename_suffix": "", "remove_source": True})
+        self.assertEqual(config.filename_suffix, "")
+        self.assertEqual(config.default_options().filename_suffix, "")
+
     def test_default_options_merge(self):
         config = PluginConfig.from_dict(
             {
@@ -192,7 +201,15 @@ class JobOptionsTest(unittest.TestCase):
         )
         self.assertTrue(JobOptions.from_dict({"resolution": "custom", "custom_width": 10}).validate())
         self.assertTrue(JobOptions.from_dict({"fps": "custom", "fps_custom": "abc"}).validate())
+        # 同目录输出且后缀为空：默认拒绝（会覆盖源文件）
         self.assertTrue(JobOptions.from_dict({"filename_suffix": "", "output_mode": "sibling"}).validate())
+        # 开启“成功后删除源文件”后允许原地替换源文件
+        self.assertEqual(
+            JobOptions.from_dict(
+                {"filename_suffix": "", "output_mode": "sibling", "remove_source": True}
+            ).validate(),
+            [],
+        )
         self.assertFalse(
             JobOptions.from_dict(
                 {"filename_suffix": "", "output_mode": "directory", "output_dir": "/medias/out"}
@@ -324,6 +341,60 @@ class PathSafetyTest(unittest.TestCase):
         )
         self.assertEqual(options.validate(), [])
         self.assertTrue(JobOptions.from_dict({"container": "mp4", "codec": "vp9"}).validate())
+
+
+    def test_build_output_path_inplace_replace(self):
+        config = PluginConfig.from_dict({"allowed_roots": [str(self.media)]})
+        # 空后缀 + 成功后删除源文件 = 原地替换，输出路径就是源文件
+        options = JobOptions.from_dict(
+            {
+                "container": "mkv",
+                "output_mode": "sibling",
+                "filename_suffix": "",
+                "remove_source": True,
+            }
+        )
+        dest, error = build_output_path(str(self.video), options, config)
+        self.assertIsNone(error)
+        self.assertEqual(dest.resolve(), self.video.resolve())
+
+        # 不开启删除源文件时仍然禁止同目录空后缀
+        options = JobOptions.from_dict(
+            {"container": "mkv", "output_mode": "sibling", "filename_suffix": ""}
+        )
+        dest, error = build_output_path(str(self.video), options, config)
+        self.assertIsNone(dest)
+        self.assertIn("原地替换", error)
+
+        # 目标容器不同（mkv → mp4）时，同名不同扩展名，成功后删除旧源文件
+        options = JobOptions.from_dict(
+            {
+                "container": "mp4",
+                "output_mode": "sibling",
+                "filename_suffix": "",
+                "remove_source": True,
+            }
+        )
+        dest, error = build_output_path(str(self.video), options, config)
+        self.assertIsNone(error)
+        self.assertEqual(dest, self.media / "movie (2024).mp4")
+
+    def test_build_output_path_inplace_via_directory_mode(self):
+        config = PluginConfig.from_dict({"allowed_roots": [str(self.media)]})
+        options = JobOptions.from_dict(
+            {
+                "container": "mkv",
+                "output_mode": "directory",
+                "output_dir": str(self.media),
+                "filename_suffix": "",
+                "remove_source": True,
+            }
+        )
+        dest, error = build_output_path(str(self.video), options, config)
+        self.assertIsNone(error)
+        self.assertEqual(dest.resolve(), self.video.resolve())
+        # 已有同名输出且未开启 overwrite_existing 时不追加序号（因为就是源文件本身）
+        self.assertFalse(any(item.name.startswith("movie (2024) (2)") for item in self.media.iterdir()))
 
 
 class FolderExpansionTest(unittest.TestCase):
@@ -469,6 +540,8 @@ class FolderExpansionTest(unittest.TestCase):
         self.assertFalse(truncated)
         self.assertEqual(sorted(pathlib.Path(item).name for item in files),
                          ["a.transcoded.mkv", "b.transcoded.mp4"])
+
+
 
 
 if __name__ == "__main__":
