@@ -17,6 +17,11 @@ v2.6 adds regression coverage for the task runtime: manual (user triggered)
 tasks force regeneration/overwrite of previously generated machine-translated
 subtitles, and sidecar subtitle file names without a usable language tag must
 not raise ``ValueError`` inside the iso639 lookup.
+v2.10 adds subtitle compatibility and image recognition: ASS/SSA subtitles
+(external sidecars and embedded text streams) are converted to same-language
+SRT files before any skip checks, and bitmap subtitles (PGS/VobSub/DVB) plus
+ASS vector drawings are rendered to subtitle-only images and translated to
+Chinese SRT through a vision-capable LLM.
 """
 
 import json
@@ -245,6 +250,8 @@ PLUGIN_API_MODELS = [
     "max_retries",
     "zh_only",
     "ignore_if_chinese_exists",
+    "ass_to_srt",
+    "vision_subtitle",
 ]
 
 REMOVED_CONFIG_KEYS = ["enable_batch", "batch_size", "context_window", "enable_merge"]
@@ -271,8 +278,8 @@ class AiSubV2PluginConfigTest(unittest.TestCase):
         self.plugin = plugin_module.AiSubV2()
 
     # -- 1. version -------------------------------------------------------
-    def test_plugin_version_is_2_7_1(self):
-        self.assertEqual(plugin_module.AiSubV2.plugin_version, "2.7.1")
+    def test_plugin_version_is_2_10_0(self):
+        self.assertEqual(plugin_module.AiSubV2.plugin_version, "2.10.0")
 
     # -- 2. defaults + removed keys --------------------------------------
     def test_get_form_defaults_and_removed_keys(self):
@@ -291,6 +298,8 @@ class AiSubV2PluginConfigTest(unittest.TestCase):
             "max_retries": 3,
             "zh_only": False,
             "ignore_if_chinese_exists": True,
+            "ass_to_srt": False,
+            "vision_subtitle": False,
         }
         for key, value in expected_defaults.items():
             self.assertIn(key, defaults, f"默认配置缺少 {key}")
@@ -401,6 +410,8 @@ class AiSubV2PluginConfigTest(unittest.TestCase):
         )
         self.assertIs(self.plugin._zh_only, False)
         self.assertIs(self.plugin._ignore_if_chinese_exists, True)
+        self.assertIs(self.plugin._ass_to_srt, False)
+        self.assertIs(self.plugin._vision_subtitle, False)
 
     def test_zh_only_and_ignore_explicit_values(self):
         self.plugin.init_plugin(
@@ -410,10 +421,30 @@ class AiSubV2PluginConfigTest(unittest.TestCase):
                 "translate_zh": False,
                 "zh_only": True,
                 "ignore_if_chinese_exists": False,
+                "ass_to_srt": True,
+                "vision_subtitle": True,
             }
         )
         self.assertIs(self.plugin._zh_only, True)
         self.assertIs(self.plugin._ignore_if_chinese_exists, False)
+        self.assertIs(self.plugin._ass_to_srt, True)
+        self.assertIs(self.plugin._vision_subtitle, True)
+
+    def test_vision_only_config_creates_provider(self):
+        """只开启图像字幕识别时也需要创建大模型客户端。"""
+        self.plugin.init_plugin(
+            {
+                "enabled": False,
+                "enable_asr": False,
+                "translate_zh": False,
+                "vision_subtitle": True,
+                "llm_base_url": "https://api.deepseek.com",
+                "llm_api_key": "sk-test",
+                "llm_model": "vision-model",
+            }
+        )
+        self.assertIsNotNone(self.plugin._llm_provider)
+        self.assertNotIn("ChatGPT", GET_CONFIG_KEYS)
 
     # -- 8. regression: incomplete config must still stop the service ------
     def test_incomplete_llm_config_still_stops_service(self):
@@ -753,7 +784,7 @@ class AiSubV2ManualOverwriteTest(unittest.TestCase):
         self.plugin._AiSubV2__generate_subtitle = self._fake_generate
         self.plugin._AiSubV2__translate_zh_subtitle = self._fake_translate
 
-    def _fake_generate(self, video_file, subtitle_file, enable_asr=True):
+    def _fake_generate(self, video_file, subtitle_file, enable_asr=True, converted_subtitles=None):
         self.generated.append((video_file, subtitle_file))
         return True, "en", f"{subtitle_file}.en.srt"
 
@@ -825,6 +856,644 @@ class AiSubV2ManualOverwriteTest(unittest.TestCase):
             lambda video_file: (True, "Movie (2026).chs.srt")
         )
         self.assertEqual(plugin._AiSubV2__chinese_subtitle_exists("/media/Movie (2026).mkv"), (True, False))
+
+
+SAMPLE_CONVERTIBLE_ASS = """\
+[Script Info]
+ScriptType: v4.00+
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize
+Style: Default,Arial,48
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,你好，世界
+Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,{\\an8}Second line
+"""
+
+
+class _FakeFfmpeg:
+    """ffmpeg wrapper stand-in: the conversion tests must not spawn subprocesses."""
+
+    metadata = {"streams": []}
+    extract_calls = []
+    embedded_ass = SAMPLE_CONVERTIBLE_ASS
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def get_video_metadata(self, video_path):
+        return _FakeFfmpeg.metadata
+
+    def extract_subtitle_from_video(
+        self, video_path, subtitle_path, subtitle_index=None, subtitle_codec=None
+    ):
+        _FakeFfmpeg.extract_calls.append(
+            {"index": subtitle_index, "codec": subtitle_codec}
+        )
+        pathlib.Path(subtitle_path).write_text(_FakeFfmpeg.embedded_ass, encoding="utf-8")
+        return True
+
+
+class AiSubV2AssToSrtTest(unittest.TestCase):
+    """v2.8: ASS/SSA subtitles are converted to SRT before the skip checks."""
+
+    def setUp(self):
+        LOG_RECORDS.clear()
+        self._original_ffmpeg = plugin_module.Ffmpeg
+        self._original_iso639 = plugin_module.iso639
+        plugin_module.Ffmpeg = _FakeFfmpeg
+        plugin_module.iso639 = _RealisticIso639
+        _FakeFfmpeg.metadata = {"streams": []}
+        _FakeFfmpeg.extract_calls = []
+        self.addCleanup(self._restore_stubs)
+
+        self.tmpdir = pathlib.Path(tempfile.mkdtemp(prefix="aisubv2-ass-to-srt-"))
+        self.addCleanup(shutil.rmtree, self.tmpdir, True)
+        self.video = self.tmpdir / "Movie (2026) - 2160p.mkv"
+        self.video.write_bytes(b"video")
+
+        self.plugin = plugin_module.AiSubV2()
+        self.plugin._file_size = 0
+        self.plugin._translate_preference = "english_first"
+        self.plugin._enable_asr = False
+        self.plugin._translate_zh = False
+        self.plugin._send_notify = False
+        self.plugin._ignore_if_chinese_exists = True
+        self.plugin._ass_to_srt = True
+        self.plugin._AiSubV2__chinese_subtitle_exists = lambda video_file: (False, False)
+        self.plugin._AiSubV2__target_subtitle_exists = lambda video_file: False
+        self.generated = []
+        self.plugin._AiSubV2__generate_subtitle = self._fake_generate
+
+    def _restore_stubs(self):
+        plugin_module.Ffmpeg = self._original_ffmpeg
+        plugin_module.iso639 = self._original_iso639
+
+    def _fake_generate(self, video_file, subtitle_file, enable_asr=True, converted_subtitles=None):
+        self.generated.append((video_file, subtitle_file))
+        return True, "en", f"{subtitle_file}.en.srt"
+
+    def _write_ass(self, name, text=SAMPLE_CONVERTIBLE_ASS):
+        path = self.tmpdir / name
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def _run(self, force=False):
+        return self.plugin._AiSubV2__process_autosub(str(self.video), force=force)
+
+    def test_external_ass_is_converted_before_skip_checks(self):
+        """外挂 ASS 在“已存在中文字幕则跳过”判断之前转换为同语言 SRT。"""
+        self._write_ass("Movie (2026) - 2160p.chs.ass")
+        self.plugin._AiSubV2__chinese_subtitle_exists = lambda video_file: (True, False)
+
+        status = self._run()
+
+        self.assertEqual(status, plugin_module.TaskStatus.IGNORED)
+        target = self.tmpdir / "Movie (2026) - 2160p.chs.srt"
+        self.assertTrue(target.is_file(), "被跳过的视频也必须拿到 SRT 字幕")
+        content = target.read_text(encoding="utf-8")
+        self.assertIn("你好，世界", content)
+        self.assertNotIn("{\\an8}", content)
+        self.assertEqual(self.generated, [], "中文字幕已存在时不应继续生成/翻译")
+        self.assertTrue(
+            any("ASS字幕转SRT" in message for _level, message in LOG_RECORDS),
+            f"应记录转换日志，实际日志：{LOG_RECORDS}",
+        )
+
+    def test_disabled_option_does_not_convert(self):
+        self.plugin._ass_to_srt = False
+        self._write_ass("Movie (2026) - 2160p.chs.ass")
+        self.plugin._AiSubV2__target_subtitle_exists = lambda video_file: True
+
+        status = self._run()
+
+        self.assertEqual(status, plugin_module.TaskStatus.IGNORED)
+        self.assertFalse((self.tmpdir / "Movie (2026) - 2160p.chs.srt").exists())
+
+    def test_existing_srt_is_never_overwritten(self):
+        target = self.tmpdir / "Movie (2026) - 2160p.chs.srt"
+        target.write_text("already here", encoding="utf-8")
+        self._write_ass("Movie (2026) - 2160p.chs.ass")
+        self.plugin._AiSubV2__target_subtitle_exists = lambda video_file: True
+
+        status = self._run()
+
+        self.assertEqual(status, plugin_module.TaskStatus.IGNORED)
+        self.assertEqual(target.read_text(encoding="utf-8"), "already here")
+
+    def test_embedded_ass_stream_is_extracted_and_converted(self):
+        _FakeFfmpeg.metadata = {
+            "streams": [
+                {"codec_type": "video", "codec_name": "h264"},
+                {"codec_type": "subtitle", "codec_name": "ass", "tags": {"language": "eng"}},
+                {
+                    "codec_type": "subtitle",
+                    "codec_name": "ass",
+                    "tags": {"language": "chi"},
+                    "disposition": {"forced": True},
+                },
+            ]
+        }
+
+        status = self._run()
+
+        self.assertEqual(status, plugin_module.TaskStatus.COMPLETED)
+        target = self.tmpdir / "Movie (2026) - 2160p.en.srt"
+        self.assertTrue(target.is_file(), "内嵌 ASS 应生成 <视频>.<语言>.srt")
+        self.assertIn("你好，世界", target.read_text(encoding="utf-8"))
+        # forced 流同样转换为播放器可用的 SRT，但带 .forced 标记
+        forced_target = self.tmpdir / "Movie (2026) - 2160p.zh.forced.srt"
+        self.assertTrue(forced_target.is_file(), "forced 内嵌 ASS 也应生成 SRT")
+        self.assertEqual(
+            _FakeFfmpeg.extract_calls,
+            [{"index": 0, "codec": "copy"}, {"index": 1, "codec": "copy"}],
+            "应提取全部内嵌 ASS 流，并用 copy 保留原始 ASS",
+        )
+
+    def test_embedded_untagged_ass_uses_plain_srt_name(self):
+        _FakeFfmpeg.metadata = {
+            "streams": [
+                {"codec_type": "subtitle", "codec_name": "ass", "tags": {}},
+            ]
+        }
+
+        status = self._run()
+
+        self.assertEqual(status, plugin_module.TaskStatus.COMPLETED)
+        target = self.tmpdir / "Movie (2026) - 2160p.srt"
+        self.assertTrue(target.is_file(), "无语言标记时应使用 <视频>.srt")
+
+    def test_converted_srt_is_used_as_translation_source(self):
+        """只有外挂 ASS 字幕时，转换出的 SRT 应直接作为翻译源（不必再走音轨识别）。"""
+        self.plugin._translate_zh = True
+        # Restore the real source-selection logic (setUp stubs it for other tests).
+        self.plugin.__dict__.pop("_AiSubV2__generate_subtitle", None)
+        self._write_ass("Movie (2026) - 2160p.eng.ass")
+        _FakeFfmpeg.metadata = {
+            "streams": [
+                {"codec_type": "audio", "codec_name": "aac", "tags": {"language": "eng"}},
+            ]
+        }
+        translated = []
+
+        def _fake_translate(source_lang, source_subtitle, dest_subtitle):
+            translated.append(
+                (source_lang, str(source_subtitle), str(dest_subtitle))
+            )
+            pathlib.Path(dest_subtitle).write_text("translated", encoding="utf-8")
+            return types.SimpleNamespace(unrecovered=0)
+
+        self.plugin._AiSubV2__translate_zh_subtitle = _fake_translate
+
+        status = self._run()
+
+        self.assertEqual(status, plugin_module.TaskStatus.COMPLETED)
+        converted = self.tmpdir / "Movie (2026) - 2160p.eng.srt"
+        self.assertTrue(converted.is_file())
+        self.assertEqual(len(translated), 1)
+        source_lang, source_subtitle, dest_subtitle = translated[0]
+        self.assertEqual(source_lang, "en")
+        self.assertEqual(source_subtitle, str(converted), "应使用转换后的 SRT 作为翻译源")
+        self.assertTrue(dest_subtitle.endswith(".zh.机翻.srt"))
+
+    def test_forced_external_ass_is_not_used_as_translation_source(self):
+        """forced 字幕只有部分台词，绝不能作为整部视频的翻译源（回归：v2.8 初版缺陷）。"""
+        self.plugin._translate_zh = True
+        self.plugin.__dict__.pop("_AiSubV2__generate_subtitle", None)
+        self._write_ass("Movie (2026) - 2160p.eng.forced.ass")
+        _FakeFfmpeg.metadata = {
+            "streams": [
+                {"codec_type": "audio", "codec_name": "aac", "tags": {"language": "eng"}},
+            ]
+        }
+        translated = []
+        self.plugin._AiSubV2__translate_zh_subtitle = lambda *args: translated.append(args)
+
+        status = self._run()
+
+        forced_srt = self.tmpdir / "Movie (2026) - 2160p.eng.forced.srt"
+        self.assertTrue(forced_srt.is_file(), "forced ASS 仍应转换为播放器可用的 SRT")
+        self.assertEqual(translated, [], "forced 字幕不能作为翻译源")
+        self.assertEqual(status, plugin_module.TaskStatus.COMPLETED)
+
+    def test_untagged_external_ass_is_used_as_translation_source(self):
+        """没有语言标记的外挂 ASS 转换后也应作为翻译源，不必再走音轨识别。"""
+        self.plugin._translate_zh = True
+        self.plugin.__dict__.pop("_AiSubV2__generate_subtitle", None)
+        self._write_ass("Movie (2026) - 2160p.ass")
+        _FakeFfmpeg.metadata = {
+            "streams": [
+                {"codec_type": "audio", "codec_name": "aac", "tags": {"language": "eng"}},
+            ]
+        }
+        translated = []
+
+        def _fake_translate(source_lang, source_subtitle, dest_subtitle):
+            translated.append((source_lang, str(source_subtitle), str(dest_subtitle)))
+            pathlib.Path(dest_subtitle).write_text("translated", encoding="utf-8")
+            return types.SimpleNamespace(unrecovered=0)
+
+        self.plugin._AiSubV2__translate_zh_subtitle = _fake_translate
+
+        status = self._run()
+
+        self.assertEqual(status, plugin_module.TaskStatus.COMPLETED)
+        converted = self.tmpdir / "Movie (2026) - 2160p.srt"
+        self.assertTrue(converted.is_file())
+        self.assertEqual(len(translated), 1)
+        self.assertEqual(translated[0][1], str(converted))
+
+    def test_untagged_embedded_ass_is_used_as_translation_source(self):
+        """无语言标记的内嵌 ASS：使用干净的转换结果，而不是再用 ffmpeg 提取一遍。"""
+        self.plugin._translate_zh = True
+        self.plugin.__dict__.pop("_AiSubV2__generate_subtitle", None)
+        _FakeFfmpeg.metadata = {
+            "streams": [
+                {"codec_type": "audio", "codec_name": "aac", "tags": {"language": "eng"}},
+                {"codec_type": "subtitle", "codec_name": "ass", "tags": {}},
+            ]
+        }
+        translated = []
+
+        def _fake_translate(source_lang, source_subtitle, dest_subtitle):
+            translated.append((source_lang, str(source_subtitle), str(dest_subtitle)))
+            pathlib.Path(dest_subtitle).write_text("translated", encoding="utf-8")
+            return types.SimpleNamespace(unrecovered=0)
+
+        self.plugin._AiSubV2__translate_zh_subtitle = _fake_translate
+
+        status = self._run()
+
+        self.assertEqual(status, plugin_module.TaskStatus.COMPLETED)
+        converted = self.tmpdir / "Movie (2026) - 2160p.srt"
+        self.assertTrue(converted.is_file())
+        self.assertFalse(
+            (self.tmpdir / "Movie (2026) - 2160p.und.srt").exists(),
+            "不应再重复提取内嵌 ASS 生成 .und.srt",
+        )
+        self.assertEqual(len(translated), 1)
+        self.assertEqual(translated[0][1], str(converted))
+        self.assertEqual(
+            _FakeFfmpeg.extract_calls,
+            [{"index": 0, "codec": "copy"}],
+            "只应做一次 ASS 提取（用于转换）",
+        )
+
+    def test_existing_same_language_srt_skips_conversion(self):
+        """已有同语言 SRT 外挂字幕时不再生成重复的 ASS 转换字幕。"""
+        existing = self.tmpdir / "Movie (2026) - 2160p.en.srt"
+        existing.write_text("existing", encoding="utf-8")
+        self._write_ass("Movie (2026) - 2160p.eng.ass")
+        self.plugin._AiSubV2__target_subtitle_exists = lambda video_file: True
+
+        status = self._run()
+
+        self.assertEqual(status, plugin_module.TaskStatus.IGNORED)
+        self.assertFalse((self.tmpdir / "Movie (2026) - 2160p.eng.srt").exists())
+        self.assertEqual(existing.read_text(encoding="utf-8"), "existing")
+
+    def test_embedded_language_tags_produce_parseable_names(self):
+        """地区标记/标题短语不应生成 .en-us/.sdh/.hi 这类解析不了的后缀。"""
+        _FakeFfmpeg.metadata = {
+            "streams": [
+                {"codec_type": "subtitle", "codec_name": "ass", "tags": {"language": "en-US"}},
+                {
+                    "codec_type": "subtitle",
+                    "codec_name": "ass",
+                    "tags": {"language": "und", "title": "English SDH"},
+                },
+                {
+                    "codec_type": "subtitle",
+                    "codec_name": "ass",
+                    "tags": {"language": "und", "title": "HI"},
+                },
+            ]
+        }
+
+        status = self._run()
+
+        self.assertEqual(status, plugin_module.TaskStatus.COMPLETED)
+        names = sorted(path.name for path in self.tmpdir.glob("Movie*.srt"))
+        self.assertEqual(
+            names,
+            [
+                "Movie (2026) - 2160p.en.srt",
+                "Movie (2026) - 2160p.srt",
+            ],
+        )
+        for name in names:
+            self.assertNotIn(".en-us", name)
+            self.assertNotIn(".sdh", name)
+            self.assertNotIn(".hi", name)
+
+    def test_multiple_untagged_embedded_streams_get_distinct_srt(self):
+        """多条无语言标记的内嵌 ASS 流不能只转换第一条。"""
+        _FakeFfmpeg.metadata = {
+            "streams": [
+                {"codec_type": "subtitle", "codec_name": "ass", "tags": {}},
+                {"codec_type": "subtitle", "codec_name": "ass", "tags": {}},
+            ]
+        }
+
+        status = self._run()
+
+        self.assertEqual(status, plugin_module.TaskStatus.COMPLETED)
+        self.assertEqual(
+            sorted(path.name for path in self.tmpdir.glob("Movie*.srt")),
+            ["Movie (2026) - 2160p.2.srt", "Movie (2026) - 2160p.srt"],
+        )
+
+    def test_interrupt_during_conversion_fails_task(self):
+        """转换过程中收到插件停止信号时必须中断任务，而不是继续处理。"""
+        self._write_ass("Movie (2026) - 2160p.eng.ass")
+        self.plugin._event.set()
+        self.addCleanup(self.plugin._event.clear)
+
+        status = self._run()
+
+        self.assertEqual(status, plugin_module.TaskStatus.FAILED)
+        self.assertFalse((self.tmpdir / "Movie (2026) - 2160p.eng.srt").exists())
+
+    def test_broken_ass_does_not_fail_the_task(self):
+        self._write_ass(
+            "Movie (2026) - 2160p.chs.ass",
+            "[Script Info]\nScriptType: v4.00+\n",
+        )
+
+        status = self._run()
+
+        self.assertEqual(status, plugin_module.TaskStatus.COMPLETED)
+        self.assertFalse((self.tmpdir / "Movie (2026) - 2160p.chs.srt").exists())
+        self.assertTrue(
+            any("ASS字幕转换失败" in message for _level, message in LOG_RECORDS),
+            f"转换失败应记录warning，实际日志：{LOG_RECORDS}",
+        )
+
+    def test_task_completes_when_only_conversion_succeeds(self):
+        """字幕生成/翻译失败但 ASS 已转成 SRT 时，不应把任务标记为失败。"""
+        self._write_ass("Movie (2026) - 2160p.chs.ass")
+        self.plugin._AiSubV2__generate_subtitle = lambda *args, **kwargs: (False, None, None)
+
+        status = self._run()
+
+        self.assertEqual(status, plugin_module.TaskStatus.COMPLETED)
+        self.assertTrue((self.tmpdir / "Movie (2026) - 2160p.chs.srt").is_file())
+
+
+class AiSubV2VisionSubtitleTest(unittest.TestCase):
+    """v2.9: bitmap subtitles / ASS drawings go through the vision model."""
+
+    def setUp(self):
+        LOG_RECORDS.clear()
+        self._originals = {
+            "Ffmpeg": plugin_module.Ffmpeg,
+            "iso639": plugin_module.iso639,
+            "render_bitmap": plugin_module.subtitle_render.render_bitmap_track,
+            "render_drawings": plugin_module.subtitle_render.render_ass_drawings,
+            "translator": plugin_module.vision_engine.VisionSubtitleTranslator,
+        }
+        plugin_module.Ffmpeg = _FakeFfmpeg
+        plugin_module.iso639 = _RealisticIso639
+        _FakeFfmpeg.metadata = {"streams": [], "format": {"duration": "60.0"}}
+        _FakeFfmpeg.extract_calls = []
+        self.addCleanup(self._restore_stubs)
+
+        self.tmpdir = pathlib.Path(tempfile.mkdtemp(prefix="aisubv2-vision-"))
+        self.addCleanup(shutil.rmtree, self.tmpdir, True)
+        self.video = self.tmpdir / "Movie.mkv"
+        self.video.write_bytes(b"video")
+
+        self.render_calls = []
+        self.translator_inputs = []
+        test_self = self
+
+        def fake_render_bitmap(video_file, subtitle_index, video_meta, work_dir, **kwargs):
+            test_self.render_calls.append(("bitmap", subtitle_index))
+            image = pathlib.Path(work_dir) / "frame_0.png"
+            image.write_bytes(b"png")
+            return [plugin_module.subtitle_render.RenderedCue(1000, 2000, str(image))]
+
+        def fake_render_drawings(ass_path, work_dir, **kwargs):
+            test_self.render_calls.append(("drawings", str(ass_path)))
+            image = pathlib.Path(work_dir) / "frame_10.png"
+            image.write_bytes(b"png")
+            return [plugin_module.subtitle_render.RenderedCue(5000, 6000, str(image))]
+
+        class _FakeVisionTranslator:
+            def __init__(self, *args, **kwargs):
+                self.result = types.SimpleNamespace(
+                    total=1,
+                    translated=1,
+                    empty=0,
+                    failed=0,
+                    requests=1,
+                    prompt_tokens=3,
+                    completion_tokens=2,
+                    elapsed=0.01,
+                )
+
+            def translate_cues(self, cues):
+                test_self.translator_inputs.append(list(cues))
+                return [
+                    plugin_module.vision_engine.VisionCue(
+                        cue.start_ms, cue.end_ms, f"中文{index}"
+                    )
+                    for index, cue in enumerate(cues, 1)
+                ]
+
+        plugin_module.subtitle_render.render_bitmap_track = fake_render_bitmap
+        plugin_module.subtitle_render.render_ass_drawings = fake_render_drawings
+        plugin_module.vision_engine.VisionSubtitleTranslator = _FakeVisionTranslator
+
+        self.plugin = plugin_module.AiSubV2()
+        self.plugin._file_size = 0
+        self.plugin._translate_preference = "english_first"
+        self.plugin._enable_asr = False
+        self.plugin._send_notify = False
+        self.plugin._ignore_if_chinese_exists = True
+        self.plugin._ass_to_srt = False
+        self.plugin._translate_zh = False
+        self.plugin._vision_subtitle = True
+        self.plugin._llm_provider = types.SimpleNamespace(last_usage=None)
+        self.plugin._max_retries = 2
+        self.generated = []
+        self.plugin._AiSubV2__generate_subtitle = self._fake_generate
+        self.plugin._AiSubV2__chinese_subtitle_exists = lambda video_file: (False, False)
+        self.plugin._AiSubV2__target_subtitle_exists = lambda video_file: False
+
+    def _restore_stubs(self):
+        plugin_module.Ffmpeg = self._originals["Ffmpeg"]
+        plugin_module.iso639 = self._originals["iso639"]
+        plugin_module.subtitle_render.render_bitmap_track = self._originals["render_bitmap"]
+        plugin_module.subtitle_render.render_ass_drawings = self._originals["render_drawings"]
+        plugin_module.vision_engine.VisionSubtitleTranslator = self._originals["translator"]
+
+    def _fake_generate(self, video_file, subtitle_file, enable_asr=True, converted_subtitles=None):
+        self.generated.append((video_file, subtitle_file))
+        return True, "en", f"{subtitle_file}.en.srt"
+
+    def _run(self, force=False):
+        return self.plugin._AiSubV2__process_autosub(str(self.video), force=force)
+
+    @staticmethod
+    def _image_meta():
+        return {
+            "streams": [
+                {"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080},
+                {"codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle"},
+            ],
+            "format": {"duration": "60.0"},
+        }
+
+    @staticmethod
+    def _text_meta():
+        return {
+            "streams": [
+                {"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080},
+                {"codec_type": "audio", "codec_name": "aac", "tags": {"language": "eng"}},
+                {"codec_type": "subtitle", "codec_name": "subrip", "tags": {"language": "eng"}},
+            ],
+            "format": {"duration": "60.0"},
+        }
+
+    def test_bitmap_subtitle_writes_chinese_srt(self):
+        _FakeFfmpeg.metadata = self._image_meta()
+
+        status = self._run()
+
+        self.assertEqual(status, plugin_module.TaskStatus.COMPLETED)
+        dest = self.tmpdir / "Movie.zh.机翻.srt"
+        self.assertTrue(dest.is_file(), "视觉识别结果应写成中文 SRT")
+        content = dest.read_text(encoding="utf-8")
+        self.assertIn("中文1", content)
+        self.assertIn("00:00:01,000 --> 00:00:02,000", content)
+        self.assertEqual(self.render_calls, [("bitmap", 0)])
+        self.assertEqual(self.generated, [], "视觉识别成功后不应再走字幕生成/ASR")
+        self.assertEqual(len(self.translator_inputs), 1)
+
+    def test_auto_task_does_not_repeat_vision_when_output_exists(self):
+        _FakeFfmpeg.metadata = self._image_meta()
+        self.assertEqual(self._run(), plugin_module.TaskStatus.COMPLETED)
+        self.assertTrue((self.tmpdir / "Movie.zh.机翻.srt").is_file())
+        self.assertEqual(len(self.render_calls), 1)
+
+        # 第二次自动任务：机翻字幕已存在，不应再调用视觉模型（避免重复扣费）
+        self.plugin._AiSubV2__chinese_subtitle_exists = lambda video_file: (True, True)
+        status = self._run(force=False)
+
+        self.assertEqual(status, plugin_module.TaskStatus.IGNORED)
+        self.assertEqual(len(self.render_calls), 1, "已有机翻字幕时不应重复视觉识别")
+
+    def test_text_subtitle_blocks_bitmap_vision(self):
+        _FakeFfmpeg.metadata = self._text_meta()
+
+        status = self._run()
+
+        self.assertEqual(status, plugin_module.TaskStatus.COMPLETED)
+        self.assertEqual(self.render_calls, [], "有文本字幕源时不应调用视觉识别")
+        self.assertEqual(len(self.generated), 1)
+
+    def test_vision_failure_falls_back_to_normal_flow(self):
+        _FakeFfmpeg.metadata = self._image_meta()
+
+        def broken_render(*args, **kwargs):
+            raise plugin_module.subtitle_render.RenderError("render failed")
+
+        plugin_module.subtitle_render.render_bitmap_track = broken_render
+
+        status = self._run()
+
+        self.assertEqual(status, plugin_module.TaskStatus.COMPLETED)
+        self.assertEqual(len(self.generated), 1, "视觉识别失败应回退到原有流程")
+        self.assertFalse((self.tmpdir / "Movie.zh.机翻.srt").exists())
+
+    def test_bitmap_stream_selection_skips_forced_and_prefers_default(self):
+        meta = {
+            "streams": [
+                {
+                    "codec_type": "subtitle",
+                    "codec_name": "hdmv_pgs_subtitle",
+                    "disposition": {"forced": True},
+                },
+                {
+                    "codec_type": "subtitle",
+                    "codec_name": "dvd_subtitle",
+                    "disposition": {"default": True},
+                },
+                {"codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle"},
+            ]
+        }
+        stream = plugin_module.AiSubV2._AiSubV2__find_bitmap_subtitle_stream(meta)
+        self.assertEqual(stream["codec"], "dvd_subtitle")
+        self.assertEqual(stream["index"], 1)
+        self.assertIsNone(
+            plugin_module.AiSubV2._AiSubV2__find_bitmap_subtitle_stream(
+                {
+                    "streams": [
+                        {
+                            "codec_type": "subtitle",
+                            "codec_name": "hdmv_pgs_subtitle",
+                            "disposition": {"forced": True},
+                        }
+                    ]
+                }
+            )
+        )
+
+    def test_ass_drawings_are_merged_into_translated_srt(self):
+        self.plugin._translate_zh = True
+        self.plugin._AiSubV2__generate_subtitle = lambda *args, **kwargs: (
+            True,
+            "en",
+            str(self.tmpdir / "Movie.en.srt"),
+        )
+        translated_dest = self.tmpdir / "Movie.zh.机翻.srt"
+
+        def fake_translate(source_lang, source_subtitle, dest_subtitle):
+            pathlib.Path(dest_subtitle).write_text(
+                "1\n00:00:01,000 --> 00:00:02,000\n对白\n", encoding="utf-8"
+            )
+            return types.SimpleNamespace(unrecovered=0)
+
+        self.plugin._AiSubV2__translate_zh_subtitle = fake_translate
+        self.plugin._AiSubV2__find_ass_drawing_source = lambda video_file: (
+            "/tmp/drawing.ass",
+            None,
+        )
+
+        status = self._run()
+
+        self.assertEqual(status, plugin_module.TaskStatus.COMPLETED)
+        content = translated_dest.read_text(encoding="utf-8")
+        self.assertIn("对白", content)
+        self.assertIn("中文1", content, "ASS 绘图识别结果应并入中文 SRT")
+        self.assertIn(("drawings", "/tmp/drawing.ass"), self.render_calls)
+
+    def test_merge_vision_entries_into_srt(self):
+        dest = self.tmpdir / "Movie.zh.机翻.srt"
+        dest.write_text(
+            "1\n00:00:01,000 --> 00:00:02,000\n对白一\n\n"
+            "2\n00:00:04,000 --> 00:00:05,000\n对白二\n",
+            encoding="utf-8",
+        )
+        entries = [
+            plugin_module.vision_engine.VisionCue(1000, 2000, "标牌"),
+            plugin_module.vision_engine.VisionCue(3000, 3500, "新增"),
+        ]
+
+        merged = self.plugin._AiSubV2__merge_vision_entries_into_srt(str(dest), entries)
+
+        self.assertEqual(merged, 2)
+        content = dest.read_text(encoding="utf-8")
+        self.assertIn("对白一\n标牌", content, "时间重叠的译文应并入同一条字幕")
+        self.assertIn("新增", content)
+        blocks = [block for block in content.strip().split("\n\n") if block.strip()]
+        self.assertEqual(len(blocks), 3)
+        self.assertTrue(blocks[0].startswith("1\n00:00:01,000"))
+        self.assertTrue(blocks[1].startswith("2\n00:00:03,000"))
+        self.assertTrue(blocks[2].startswith("3\n00:00:04,000"))
 
 
 class AiSubV2TaskQueueTest(unittest.TestCase):

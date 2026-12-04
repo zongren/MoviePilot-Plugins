@@ -44,19 +44,23 @@ class Ffmpeg:
         return None
 
     @staticmethod
-    def extract_subtitle_from_video(video_path, subtitle_path, subtitle_index=None):
+    def extract_subtitle_from_video(video_path, subtitle_path, subtitle_index=None, subtitle_codec=None):
         """
         从视频中提取字幕
+
+        :param subtitle_index: 字幕流序号（0 起，包含位图字幕流），None 表示由 ffmpeg 选择
+        :param subtitle_codec: 输出字幕编码，如 "copy" 原样保留（ASS/SSA）、"srt" 转成 SRT；
+                               None 表示按输出扩展名使用容器默认编码
         """
         if not video_path or not subtitle_path:
             return False
 
-        if subtitle_index:
-            command = ['ffmpeg', "-hide_banner", "-loglevel", "warning", '-y', '-i', video_path,
-                       '-map', f'0:s:{subtitle_index}',
-                       subtitle_path]
-        else:
-            command = ['ffmpeg', "-hide_banner", "-loglevel", "warning", '-y', '-i', video_path, subtitle_path]
+        command = ['ffmpeg', "-hide_banner", "-loglevel", "warning", '-y', '-i', video_path]
+        if subtitle_index is not None:
+            command += ['-map', f'0:s:{subtitle_index}']
+        if subtitle_codec:
+            command += ['-c:s', subtitle_codec]
+        command.append(subtitle_path)
         ret = subprocess.run(command).returncode
         if ret == 0:
             return True

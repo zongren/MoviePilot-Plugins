@@ -4,6 +4,13 @@ Modules
 -------
 * :mod:`srt_engine` -- SRT parsing plus the whole-file, id-keyed translation
   engine (repair + chunked fallback).  Standard library only.
+* :mod:`ass_engine` -- ASS/SSA parsing (including drawing events) and
+  conversion to plain SRT, plus discovery of external/embedded ASS
+  subtitles.  Standard library only.
+* :mod:`subtitle_render` -- renders subtitle layers (ASS vector drawings,
+  bitmap PGS/VobSub/DVB streams) to per-cue PNG images for a vision model.
+* :mod:`vision_engine` -- batched image -> Chinese subtitle recognition on
+  top of the providers' multimodal API.
 * :mod:`openai_translate` -- provider layer for OpenAI Chat Completions,
   OpenAI Responses and Anthropic Messages wire formats.
 * :mod:`chinese` -- Chinese language tag / content detection used by the
@@ -14,4 +21,11 @@ can be loaded standalone (e.g. by ``tools/translate_srt.py``) without pulling
 in MoviePilot.
 """
 
-__all__ = ["srt_engine", "openai_translate", "chinese"]
+__all__ = [
+    "ass_engine",
+    "srt_engine",
+    "subtitle_render",
+    "vision_engine",
+    "openai_translate",
+    "chinese",
+]

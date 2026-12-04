@@ -14,6 +14,8 @@ from lxml import etree
 from dataclasses import dataclass
 from enum import Enum
 import queue
+import re
+import shutil
 import threading
 from uuid import uuid4
 from app.core.config import settings
@@ -25,7 +27,11 @@ from app.log import logger
 from app.plugins import _PluginBase
 from app.utils.system import SystemUtils
 from .ffmpeg import Ffmpeg
+from .translate import ass_engine
 from .translate import chinese
+from .translate import srt_engine
+from .translate import subtitle_render
+from .translate import vision_engine
 from .translate.openai_translate import create_provider
 from .translate.srt_engine import SubtitleTranslator
 
@@ -90,6 +96,21 @@ TASK_STATUS_META = {
     TaskStatus.FAILED: ("失败", "text-error"),
 }
 
+# 位图字幕编码：不能作为文本字幕源，需要视觉模型识别
+IMAGE_SUBTITLE_CODECS = frozenset({"dvd_subtitle", "dvb_subtitle", "hdmv_pgs_subtitle"})
+
+# 字幕文件名/字幕流标题中属于标记而非语言的词
+SUBTITLE_METADATA_FLAGS = frozenset({"default", "forced", "foreign", "sdh", "cc", "hi", "机翻"})
+
+
+@dataclass
+class ConvertedSubtitle:
+    """ASS/SSA 字幕转换生成的 SRT 字幕。"""
+
+    path: str
+    language: str = ""
+    forced: bool = False
+
 
 class AiSubV2(_PluginBase):
     # 插件名称
@@ -101,7 +122,7 @@ class AiSubV2(_PluginBase):
     # 主题色
     plugin_color = "#2C4F7E"
     # 插件版本
-    plugin_version = "2.7.1"
+    plugin_version = "2.10.0"
     # 插件作者
     plugin_author = "zongren"
     # 作者主页
@@ -131,6 +152,8 @@ class AiSubV2(_PluginBase):
     _translate_zh = None
     _zh_only = None
     _ignore_if_chinese_exists = None
+    _ass_to_srt = None
+    _vision_subtitle = None
     _llm_api_type = None
     _llm_base_url = None
     _llm_api_key = None
@@ -170,9 +193,13 @@ class AiSubV2(_PluginBase):
         self._translate_zh = config.get('translate_zh', False)
         self._zh_only = config.get('zh_only', False)
         self._ignore_if_chinese_exists = config.get('ignore_if_chinese_exists', True)
+        # 视频仅有 ASS/SSA 字幕时额外生成 SRT，兼容无法渲染 ASS 的播放器
+        self._ass_to_srt = config.get('ass_to_srt', False)
+        # 位图字幕/ASS 矢量绘图使用视觉模型识别并翻译
+        self._vision_subtitle = config.get('vision_subtitle', False)
         # 每次初始化都先清空旧的大模型客户端，避免残留配置继续被使用
         self._llm_provider = None
-        if self._translate_zh:
+        if self._translate_zh or self._vision_subtitle:
             self._llm_api_type = config.get('llm_api_type', 'openai_chat')
             self._llm_base_url = (config.get('llm_base_url') or '').strip()
             self._llm_api_key = (config.get('llm_api_key') or '').strip()
@@ -181,7 +208,10 @@ class AiSubV2(_PluginBase):
             self._llm_max_tokens = int(config.get('llm_max_tokens')) if config.get('llm_max_tokens') else 64000
             self._max_retries = int(config.get('max_retries')) if config.get('max_retries') else 3
             if not self._llm_base_url or not self._llm_api_key or not self._llm_model:
-                logger.error("翻译依赖于独立的大模型配置，请先维护 llm_base_url / llm_api_key / llm_model")
+                logger.error(
+                    "翻译/图像字幕识别依赖于独立的大模型配置，"
+                    "请先维护 llm_base_url / llm_api_key / llm_model"
+                )
                 config_ready = False
             else:
                 try:
@@ -392,9 +422,45 @@ class AiSubV2(_PluginBase):
         start_time = time.time()
         file_path, file_ext = os.path.splitext(video_file)
         file_name = os.path.basename(video_file)
+        converted_subtitles: List[ConvertedSubtitle] = []
 
         try:
             logger.info(f"开始处理文件：{video_file} ...")
+            # ASS/SSA 字幕转 SRT：部分播放器（如部分 Android TV）无法渲染 ASS，
+            # 先把外挂/内嵌 ASS 字幕转换成同语言的 SRT。必须放在“已存在中文字幕则跳过”
+            # 等跳过判断之前，保证被跳过的视频也能拿到可播放的 SRT 字幕
+            if self._ass_to_srt:
+                try:
+                    converted_subtitles = self.__convert_ass_subtitles(video_file)
+                except UserInterruptException:
+                    raise
+                except Exception as e:
+                    logger.warn(f"ASS字幕转SRT失败，继续后续处理：{e}")
+                if converted_subtitles:
+                    logger.info(
+                        f"ASS字幕转SRT完成：{len(converted_subtitles)} 个 -> "
+                        f"{[os.path.basename(item.path) for item in converted_subtitles]}"
+                    )
+            # 图像字幕（PGS/VobSub/DVB 位图）无法作为文本字幕源时，
+            # 用视觉模型直接识别并翻译成中文
+            vision_srt = None
+            if self._vision_subtitle:
+                try:
+                    vision_srt = self.__vision_bitmap_subtitle(video_file, file_path, force=force)
+                except UserInterruptException:
+                    raise
+                except Exception as e:
+                    logger.warn(f"图像字幕识别失败，继续后续处理：{e}")
+            if vision_srt:
+                end_time = time.time()
+                message = f" 媒体: {file_name}\n 图像字幕识别完成\n 字幕翻译语言: zh\n "
+                if converted_subtitles:
+                    message += f"ASS字幕转SRT: {len(converted_subtitles)} 个\n "
+                message += f"耗时：{round(end_time - start_time, 2)}秒"
+                logger.info(f"自动字幕生成 处理完成：{message}")
+                if self._send_notify:
+                    self.post_message(mtype=NotificationType.Plugin, title="【自动字幕生成】", text=message)
+                return TaskStatus.COMPLETED
             # 已存在中文字幕（外挂/内嵌）时跳过；
             # 手动执行时，若已存在的只是插件此前生成的机翻字幕，则强制重新生成并覆盖
             if self._ignore_if_chinese_exists:
@@ -409,8 +475,22 @@ class AiSubV2(_PluginBase):
                 logger.warn(f"字幕文件已经存在，不进行处理")
                 return TaskStatus.IGNORED
             # 生成字幕
-            ret, lang, gen_sub_path = self.__generate_subtitle(video_file, file_path, self._enable_asr)
+            ret, lang, gen_sub_path = self.__generate_subtitle(
+                video_file, file_path, self._enable_asr, converted_subtitles
+            )
             if not ret:
+                # 已成功把 ASS 字幕转成 SRT 时，本次任务的核心目标（兼容 SRT 字幕）已达成
+                if converted_subtitles:
+                    end_time = time.time()
+                    message = (
+                        f" 媒体: {file_name}\n"
+                        f" 仅完成 ASS 字幕转 SRT：{len(converted_subtitles)} 个\n "
+                        f"耗时：{round(end_time - start_time, 2)}秒"
+                    )
+                    logger.info(f"自动字幕生成 处理完成：{message}")
+                    if self._send_notify:
+                        self.post_message(mtype=NotificationType.Plugin, title="【自动字幕生成】", text=message)
+                    return TaskStatus.COMPLETED
                 message = f" 媒体: {file_name}\n 生成字幕失败，跳过后续处理"
                 if self._send_notify:
                     self.post_message(mtype=NotificationType.Plugin, title="【自动字幕生成】", text=message)
@@ -428,10 +508,24 @@ class AiSubV2(_PluginBase):
                         text=f" 媒体: {file_name}\n 有 {result.unrecovered} 条字幕未能翻译，已保留原文",
                     )
 
+            # ASS/SSA 矢量绘图（标志、特效字）无法转成文本，用视觉模型识别后并入中文 SRT
+            if self._vision_subtitle and self._translate_zh:
+                try:
+                    drawing_count = self.__vision_ass_drawings(video_file, file_path)
+                except UserInterruptException:
+                    raise
+                except Exception as e:
+                    logger.warn(f"ASS矢量绘图识别失败：{e}")
+                else:
+                    if drawing_count:
+                        logger.info(f"ASS矢量绘图识别完成：新增/合并 {drawing_count} 条中文说明")
+
             end_time = time.time()
             message = f" 媒体: {file_name}\n 处理完成\n 字幕原始语言: {lang}\n "
             if self._translate_zh:
                 message += f"字幕翻译语言: zh\n "
+            if converted_subtitles:
+                message += f"ASS字幕转SRT: {len(converted_subtitles)} 个\n "
             message += f"耗时：{round(end_time - start_time, 2)}秒"
             logger.info(f"自动字幕生成 处理完成：{message}")
             if self._send_notify:
@@ -517,11 +611,13 @@ class AiSubV2(_PluginBase):
             logger.error(f"faster-whisper 处理异常：{e}")
             return False, None
 
-    def __generate_subtitle(self, video_file, subtitle_file, enable_asr=True):
+    def __generate_subtitle(self, video_file, subtitle_file, enable_asr=True, converted_subtitles=None):
         """
         生成字幕
         :param video_file: 视频文件
         :param subtitle_file: 字幕文件, 不包含后缀
+        :param enable_asr: 是否允许从音轨识别字幕
+        :param converted_subtitles: 本次 ASS 转 SRT 生成的字幕，可作为回退字幕源
         :return: 生成成功返回True，字幕语言,字幕路径，否则返回False, None, None
         """
         # 获取文件元数据
@@ -559,12 +655,23 @@ class AiSubV2(_PluginBase):
                                                                                                 prefer_subtitle_langs,
                                                                                                 only_srt=True,
                                                                                                 strict=strict,
-                                                                                                exclude_translated=True)
+                                                                                                exclude_translated=True,
+                                                                                                exclude_forced=True)
         # 获取内嵌字幕
         logger.info(f"使用 {prefer_subtitle_langs} 匹配内嵌字幕文件 ...")
         inner_sub_exist, subtitle_index, inner_sub_lang, = self.__get_video_prefer_subtitle(video_meta,
                                                                                             prefer_subtitle_langs,
                                                                                             strict=strict)
+
+        # ASS 转 SRT 生成的字幕无法通过上面的语言标记匹配时（例如文件名没有语言标记），
+        # 直接作为字幕源：避免重复提取内嵌 ASS，也让这类视频不再退回音轨识别
+        converted_source = self.__pick_converted_subtitle(converted_subtitles, prefer_subtitle_langs, strict)
+        if converted_source is not None and not external_sub_exist:
+            logger.info(
+                f"字幕源偏好：{self._translate_preference} 使用 ASS 转 SRT 字幕，"
+                f"语言 {converted_source.language or 'und'}"
+            )
+            return True, converted_source.language or 'und', converted_source.path
 
         # 优先返回符合语言要求的外部字幕
         def get_sub_path():
@@ -637,6 +744,524 @@ class AiSubV2(_PluginBase):
             else:
                 logger.error(f"生成字幕失败")
                 return False, None, None
+
+    def __convert_ass_subtitles(self, video_file: str) -> List[ConvertedSubtitle]:
+        """
+        将视频的外挂/内嵌 ASS/SSA 字幕转换为 SRT 字幕。
+
+        - 外挂字幕与源文件同名，仅扩展名换成 .srt；内嵌字幕按语言标记命名，
+          forced 字幕追加 .forced 标记；
+        - 已存在同语言 SRT 字幕时跳过转换（forced 字幕除外，它只覆盖部分台词）；
+        - 目标 SRT 已存在时不覆盖，避免破坏用户已有的字幕文件；
+        - 单个字幕转换失败只记录日志，不影响后续字幕生成流程。
+
+        :param video_file: 视频文件路径
+        :return: 新生成的 SRT 字幕列表
+        """
+        created: List[ConvertedSubtitle] = []
+        created_targets: set = set()
+        # 已有 SRT 外挂字幕覆盖的语言，避免生成重复的同语言字幕
+        covered_languages = self.__srt_subtitle_languages(video_file)
+
+        # 外挂 ASS/SSA 字幕
+        for sidecar in ass_engine.find_external_ass_subtitles(video_file):
+            self.__check_interrupt()
+            language = self.__normalize_subtitle_language(sidecar.language)
+            if not sidecar.forced and language and language in covered_languages:
+                logger.debug(f"已存在同语言SRT字幕，跳过ASS转换：{sidecar.source}")
+                continue
+            if sidecar.target in created_targets or os.path.exists(sidecar.target):
+                logger.debug(f"SRT字幕已存在，跳过ASS转换：{sidecar.target}")
+                continue
+            try:
+                cue_count = ass_engine.convert_ass_file(sidecar.source, sidecar.target)
+            except Exception as e:
+                logger.warn(f"ASS字幕转换失败：{sidecar.source} - {e}")
+                continue
+            logger.info(
+                f"ASS字幕转SRT：{os.path.basename(sidecar.source)} -> "
+                f"{os.path.basename(sidecar.target)}（{cue_count} 条）"
+            )
+            created.append(ConvertedSubtitle(sidecar.target, language, sidecar.forced))
+            created_targets.add(sidecar.target)
+            if not sidecar.forced and language:
+                covered_languages.add(language)
+
+        # 内嵌 ASS/SSA 字幕
+        try:
+            video_meta = Ffmpeg().get_video_metadata(video_file)
+        except Exception as e:
+            logger.warn(f"获取视频元数据失败，跳过内嵌ASS字幕转换：{e}")
+            video_meta = None
+        if not video_meta:
+            return created
+
+        for stream in ass_engine.find_embedded_ass_streams(video_meta):
+            self.__check_interrupt()
+            language = self.__embedded_ass_language(stream)
+            if not stream.is_forced and language and language in covered_languages:
+                logger.info(
+                    f"已存在同语言SRT字幕，跳过内嵌ASS转换：{video_file} 字幕流 {stream.index}"
+                )
+                continue
+            target = self.__embedded_ass_subtitle_path(video_file, stream, language)
+            if target in created_targets:
+                # 多个无语言标记/同语言的 ASS 流：追加序号，避免只转换第一条
+                target = self.__free_target(target, created_targets)
+            if os.path.exists(target):
+                logger.debug(f"SRT字幕已存在，跳过内嵌ASS字幕转换：{target}")
+                continue
+            temp_path = None
+            try:
+                fd, temp_path = tempfile.mkstemp(prefix='autosub-ass-', suffix='.ass')
+                os.close(fd)
+                if not Ffmpeg().extract_subtitle_from_video(
+                    video_file, temp_path, stream.index, subtitle_codec='copy'
+                ):
+                    logger.warn(f"提取内嵌ASS字幕失败：{video_file} 字幕流 {stream.index}")
+                    continue
+                cue_count = ass_engine.convert_ass_file(temp_path, target)
+            except Exception as e:
+                logger.warn(f"内嵌ASS字幕转换失败：{video_file} 字幕流 {stream.index} - {e}")
+                continue
+            finally:
+                if temp_path:
+                    try:
+                        os.remove(temp_path)
+                    except OSError:
+                        pass
+            logger.info(f"内嵌ASS字幕转SRT：{os.path.basename(target)}（{cue_count} 条）")
+            created.append(ConvertedSubtitle(target, language, stream.is_forced))
+            created_targets.add(target)
+            if not stream.is_forced and language:
+                covered_languages.add(language)
+        return created
+
+    def __embedded_ass_subtitle_path(self, video_file: str, stream, language: str = "") -> str:
+        """
+        为内嵌 ASS/SSA 字幕流生成 SRT 目标路径。
+
+        优先使用字幕流的语言标记（如 eng -> en）；无法识别语言时退回
+        `<视频名>.srt`，这是各播放器默认自动加载的外挂字幕名；forced 字幕
+        追加 `.forced` 标记，避免被当成完整字幕。
+        """
+        stem = os.path.splitext(video_file)[0]
+        lang = language or self.__embedded_ass_language(stream)
+        parts = [stem]
+        if lang:
+            parts.append(lang)
+        if getattr(stream, "is_forced", False):
+            parts.append("forced")
+        return ".".join(parts) + ".srt"
+
+    @staticmethod
+    def __free_target(target: str, taken: set) -> str:
+        """为本次转换中重名的目标追加序号，直到得到未被占用的路径。"""
+        stem, extension = os.path.splitext(target)
+        suffix = 2
+        candidate = f"{stem}.{suffix}{extension}"
+        while candidate in taken or os.path.exists(candidate):
+            suffix += 1
+            candidate = f"{stem}.{suffix}{extension}"
+        return candidate
+
+    def __embedded_ass_language(self, stream) -> str:
+        """
+        从内嵌字幕流的 language/title 标记推断 ISO 639-1 语言代码，无法识别时返回空串。
+        """
+        candidates = [
+            getattr(stream, "language", "") or "",
+            getattr(stream, "title", "") or "",
+        ]
+        for index, raw in enumerate(candidates):
+            lang = self.__resolve_known_language(raw)
+            if lang:
+                return lang
+            if index == 1:
+                # title 往往是短语（如 "English SDH"），退化为逐词识别
+                for word in re.split(r"[\s/,;|()\[\]【】]+", raw):
+                    lang = self.__resolve_known_language(word)
+                    if lang:
+                        return lang
+        return ""
+
+    @staticmethod
+    def __resolve_known_language(raw: str) -> str:
+        """
+        把语言标记（eng / en-US / 中文 ...）解析为插件自身能识别回来的语言代码。
+
+        只返回 ISO 639-1（中文统一为 zh），避免生成 .sdh/.hi/.en-us 这类
+        播放器看不懂、插件自己也匹配不上的后缀。
+        """
+        if not isinstance(raw, str):
+            return ""
+        normalized = raw.strip().lower().replace("_", "-")
+        if not normalized or normalized in SUBTITLE_METADATA_FLAGS:
+            return ""
+        if normalized in ("und", "unknown", "undetermined"):
+            return ""
+        base = normalized.split("-", 1)[0]
+        for candidate in (normalized, base):
+            lang = _to_iso639_1(candidate)
+            if lang:
+                return lang
+        if chinese.is_chinese_lang_tag(normalized) or chinese.is_chinese_lang_tag(base):
+            return "zh"
+        if any(token in raw for token in ("中文", "简体", "繁体", "简中", "繁中", "中字")):
+            return "zh"
+        return ""
+
+    @staticmethod
+    def __normalize_subtitle_language(raw: str) -> str:
+        """
+        归一化文件名里的语言标记用于偏好匹配：ISO 639-1 优先，中文统一为 zh。
+        """
+        if not isinstance(raw, str):
+            return ""
+        normalized = raw.strip().lower().replace("_", "-")
+        if not normalized or normalized in SUBTITLE_METADATA_FLAGS:
+            return ""
+        if normalized in ("und", "unknown", "undetermined"):
+            return ""
+        base = normalized.split("-", 1)[0]
+        for candidate in (normalized, base):
+            lang = _to_iso639_1(candidate)
+            if lang:
+                return lang
+        if chinese.is_chinese_lang_tag(normalized) or chinese.is_chinese_lang_tag(base):
+            return "zh"
+        return normalized if re.match(r"^[a-z]{2,3}$", base) else ""
+
+    def __srt_subtitle_languages(self, video_file: str) -> set:
+        """
+        列出视频同目录下已有（非 forced）SRT 外挂字幕的语言，用于避免生成重复字幕。
+        """
+        directory, filename = os.path.split(video_file)
+        stem, _extension = os.path.splitext(filename)
+        if not stem:
+            return set()
+        base_dir = directory or "."
+        try:
+            entries = os.listdir(base_dir)
+        except OSError:
+            return set()
+        prefix = stem + "."
+        languages = set()
+        for name in entries:
+            name_stem, extension = os.path.splitext(name)
+            if extension.lower() != ".srt":
+                continue
+            if name_stem == stem:
+                props = ""
+            elif name_stem.startswith(prefix):
+                props = name_stem[len(prefix):]
+            else:
+                continue
+            tokens = [token.strip().lower() for token in props.split(".") if token.strip()]
+            if "forced" in tokens:
+                continue
+            for token in reversed(tokens):
+                if token in SUBTITLE_METADATA_FLAGS:
+                    continue
+                language = self.__normalize_subtitle_language(token)
+                if language:
+                    languages.add(language)
+                    break
+        return languages
+
+    @staticmethod
+    def __pick_converted_subtitle(converted_subtitles, prefer_langs=None, strict: bool = False):
+        """
+        从本次 ASS 转 SRT 的结果中挑选可用的字幕源。
+
+        forced 字幕只覆盖部分台词，不能作为完整字幕源；英文优先/原音优先模式
+        下允许使用其它语言，严格模式（仅英文）只接受偏好语言。
+        """
+        candidates = [item for item in (converted_subtitles or []) if not item.forced]
+        if not candidates:
+            return None
+        if prefer_langs:
+            preferred = [
+                item for item in candidates if item.language and item.language in prefer_langs
+            ]
+            if preferred:
+                return preferred[0]
+        if strict:
+            return None
+        return candidates[0]
+
+    # ------------------------------------------------------------------
+    # 图像字幕（视觉模型）
+    # ------------------------------------------------------------------
+    def __vision_translator(self):
+        """构造一次视觉字幕识别器（复用当前大模型配置）。"""
+        return vision_engine.VisionSubtitleTranslator(
+            provider=self._llm_provider,
+            max_retries=self._max_retries or 3,
+            logger=logger,
+            interrupt_check=self.__check_interrupt,
+        )
+
+    def __has_text_subtitle_source(self, video_file, video_meta) -> bool:
+        """是否存在可作为字幕源的文本字幕（外挂 SRT 或内嵌文本字幕）。"""
+        try:
+            external_exist, _, _ = self.__external_subtitle_exists(
+                video_file,
+                None,
+                only_srt=True,
+                strict=False,
+                exclude_translated=True,
+                exclude_forced=True,
+            )
+        except Exception:
+            external_exist = False
+        if external_exist:
+            return True
+        try:
+            inner_exist, _, _ = self.__get_video_prefer_subtitle(
+                video_meta, None, strict=False, only_srt=True
+            )
+        except Exception:
+            inner_exist = False
+        return bool(inner_exist)
+
+    @staticmethod
+    def __find_bitmap_subtitle_stream(video_meta):
+        """返回首选位图字幕流（PGS/DVD/DVB，跳过 forced），没有则返回 None。"""
+        subtitle_index = 0
+        candidates = []
+        for stream in (video_meta or {}).get('streams', []):
+            if not isinstance(stream, dict) or stream.get('codec_type') != 'subtitle':
+                continue
+            index = subtitle_index
+            subtitle_index += 1
+            codec = str(stream.get('codec_name') or '').lower()
+            if codec not in IMAGE_SUBTITLE_CODECS and 'width' not in stream:
+                continue
+            disposition = stream.get('disposition') or {}
+            if disposition.get('forced'):
+                continue
+            tags = stream.get('tags') or {}
+            candidates.append({
+                'index': index,
+                'codec': codec or 'image',
+                'language': (tags.get('language') or '') if isinstance(tags, dict) else '',
+                'default': bool(disposition.get('default')),
+            })
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: (0 if item['default'] else 1, item['index']))
+        return candidates[0]
+
+    def __vision_bitmap_subtitle(self, video_file, file_path, force=False):
+        """
+        位图字幕 -> 视觉模型识别翻译 -> 生成中文 SRT。
+
+        仅在「开启图像字幕识别 + 没有可用文本字幕源 + 存在位图字幕流」时生效，
+        其它情况返回 None，让原有字幕/ASR 流程继续。
+        """
+        if not self._vision_subtitle or self._llm_provider is None:
+            return None
+        # 自动任务不重复识别：已存在机翻字幕时交给后面的跳过逻辑处理，
+        # 避免每次自动任务都重复消耗视觉模型 token（手动执行会强制重做）
+        dest = f"{file_path}.zh.机翻.srt"
+        if not force and os.path.exists(dest):
+            logger.debug(f"已存在机翻字幕，跳过图像字幕识别：{dest}")
+            return None
+        try:
+            video_meta = Ffmpeg().get_video_metadata(video_file)
+        except Exception as e:
+            logger.warn(f"获取视频元数据失败，跳过图像字幕识别：{e}")
+            return None
+        if not video_meta:
+            return None
+        if self.__has_text_subtitle_source(video_file, video_meta):
+            return None
+        stream = self.__find_bitmap_subtitle_stream(video_meta)
+        if not stream:
+            return None
+        logger.info(f"检测到位图字幕流（{stream['codec']}），使用视觉模型识别并翻译 ...")
+        work_dir = tempfile.mkdtemp(prefix='autosub-vision-')
+        try:
+            cues = subtitle_render.render_bitmap_track(
+                video_file, stream['index'], video_meta, work_dir, logger=logger
+            )
+            if not cues:
+                logger.warn("位图字幕没有渲染出可用画面，跳过图像字幕识别")
+                return None
+            translator = self.__vision_translator()
+            entries = translator.translate_cues(cues)
+            result = translator.result
+            logger.info(
+                "图像字幕识别完成："
+                f"图片 {result.total}，成功 {result.translated}，空画面 {result.empty}，"
+                f"失败 {result.failed}，请求 {result.requests} 次，"
+                f"tokens prompt {result.prompt_tokens} / completion {result.completion_tokens}，"
+                f"耗时 {result.elapsed:.2f} 秒"
+            )
+            if not entries:
+                logger.warn("视觉模型未返回可用字幕，回退后续字幕流程")
+                return None
+            with open(dest, 'w', encoding='utf-8', newline='') as fh:
+                fh.write(vision_engine.compose_srt(entries))
+            logger.info(f"图像字幕识别结果已保存：{os.path.basename(dest)}（{len(entries)} 条）")
+            return dest
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    def __find_ass_drawing_source(self, video_file):
+        """找到含矢量绘图事件的 ASS/SSA 源，返回 (路径, 需要清理的临时文件)。"""
+        for sidecar in ass_engine.find_external_ass_subtitles(video_file):
+            try:
+                document = ass_engine.parse_ass_document(
+                    ass_engine.read_text_file(sidecar.source)
+                )
+            except Exception:
+                continue
+            if any(event.has_drawing for event in document.events):
+                return sidecar.source, None
+        try:
+            video_meta = Ffmpeg().get_video_metadata(video_file)
+        except Exception:
+            video_meta = None
+        if not video_meta:
+            return None, None
+        for stream in ass_engine.find_embedded_ass_streams(video_meta):
+            fd, temp_path = tempfile.mkstemp(prefix='autosub-draw-', suffix='.ass')
+            os.close(fd)
+            try:
+                if not Ffmpeg().extract_subtitle_from_video(
+                    video_file, temp_path, stream.index, subtitle_codec='copy'
+                ):
+                    raise RuntimeError("提取 ASS 字幕失败")
+                document = ass_engine.parse_ass_document(
+                    ass_engine.read_text_file(temp_path)
+                )
+                if any(event.has_drawing for event in document.events):
+                    return temp_path, temp_path
+            except Exception:
+                pass
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+        return None, None
+
+    def __vision_ass_drawings(self, video_file, file_path) -> int:
+        """把 ASS/SSA 矢量绘图用视觉模型翻译并并入已生成的中文 SRT。"""
+        if not self._vision_subtitle or self._llm_provider is None or not self._translate_zh:
+            return 0
+        dest = f"{file_path}.zh.机翻.srt"
+        if not os.path.exists(dest):
+            return 0
+        ass_source, temp_path = self.__find_ass_drawing_source(video_file)
+        if not ass_source:
+            return 0
+        work_dir = tempfile.mkdtemp(prefix='autosub-vision-draw-')
+        try:
+            cues = subtitle_render.render_ass_drawings(ass_source, work_dir, logger=logger)
+            if not cues:
+                return 0
+            translator = self.__vision_translator()
+            entries = translator.translate_cues(cues)
+            result = translator.result
+            logger.info(
+                "ASS矢量绘图识别完成："
+                f"图片 {result.total}，成功 {result.translated}，失败 {result.failed}，"
+                f"请求 {result.requests} 次，耗时 {result.elapsed:.2f} 秒"
+            )
+            if not entries:
+                return 0
+            return self.__merge_vision_entries_into_srt(dest, entries)
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            if temp_path:
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def __srt_time_to_ms(value):
+        """把 SRT 时间戳 ``HH:MM:SS,mmm`` 转成毫秒，失败返回 None。"""
+        match = re.match(r"^\s*(\d+):(\d{1,2}):(\d{1,2})[,.](\d{1,3})\s*$", value or "")
+        if not match:
+            return None
+        fraction = match.group(4)
+        if len(fraction) == 1:
+            millis = int(fraction) * 100
+        elif len(fraction) == 2:
+            millis = int(fraction) * 10
+        else:
+            millis = int(fraction[:3])
+        seconds = (
+            int(match.group(1)) * 3600
+            + int(match.group(2)) * 60
+            + int(match.group(3))
+        )
+        return seconds * 1000 + millis
+
+    def __merge_vision_entries_into_srt(self, srt_path, entries) -> int:
+        """把视觉识别结果并入已有中文 SRT：重叠的并到同一条，否则新增一条。"""
+        doc = srt_engine.read_srt_file(srt_path)
+        if not doc.cues:
+            return 0
+        ranges = {
+            id(cue): (
+                self.__srt_time_to_ms(cue.start),
+                self.__srt_time_to_ms(cue.end),
+            )
+            for cue in doc.cues
+        }
+        merged = 0
+        for entry in entries:
+            best_cue = None
+            best_overlap = 0
+            for cue in doc.cues:
+                start, end = ranges.get(id(cue)) or (None, None)
+                if start is None or end is None:
+                    continue
+                overlap = min(end, entry.end_ms) - max(start, entry.start_ms)
+                if overlap > best_overlap:
+                    best_overlap = overlap
+                    best_cue = cue
+            if best_cue is not None:
+                if entry.text not in best_cue.text:
+                    best_cue.text = (
+                        f"{best_cue.text}\n{entry.text}" if best_cue.text else entry.text
+                    )
+                merged += 1
+            else:
+                start_text = ass_engine.format_timestamp(entry.start_ms)
+                end_text = ass_engine.format_timestamp(entry.end_ms)
+                doc.cues.append(
+                    srt_engine.Cue(
+                        id=len(doc.cues) + 1,
+                        index="",
+                        start=start_text,
+                        end=end_text,
+                        settings="",
+                        text=entry.text,
+                        timestamp_line=f"{start_text} --> {end_text}",
+                        translation=entry.text,
+                    )
+                )
+                merged += 1
+        if not merged:
+            return 0
+        doc.cues.sort(
+            key=lambda cue: (
+                self.__srt_time_to_ms(cue.start) or 0,
+                self.__srt_time_to_ms(cue.end) or 0,
+            )
+        )
+        for position, cue in enumerate(doc.cues, start=1):
+            cue.id = position
+            cue.index = str(position)
+        doc.items = list(doc.cues)
+        doc.trailing_newline = True
+        srt_engine.write_srt_file(srt_path, doc)
+        return merged
 
     @staticmethod
     def __get_library_files(in_path, exclude_path=None):
@@ -783,11 +1408,7 @@ class AiSubV2(_PluginBase):
          D.S... vplayer              VPlayer subtitle
          DES... webvtt               WebVTT subtitle
         """
-        image_based_subtitle_codecs = (
-            'dvd_subtitle',
-            'dvb_subtitle',
-            'hdmv_pgs_subtitle',
-        )
+        image_based_subtitle_codecs = IMAGE_SUBTITLE_CODECS
 
         if isinstance(prefer_lang, str) and prefer_lang:
             prefer_lang = [prefer_lang]
@@ -914,7 +1535,7 @@ class AiSubV2(_PluginBase):
 
     @staticmethod
     def __external_subtitle_exists(video_file, prefer_langs=None, only_srt=False, strict=True,
-                                   exclude_translated=False):
+                                   exclude_translated=False, exclude_forced=False):
         """
         外部字幕文件是否存在,支持多种格式及扩展需求。
         :param video_file: 视频文件路径
@@ -922,6 +1543,7 @@ class AiSubV2(_PluginBase):
         :param only_srt: 是否只匹配srt格式的字幕
         :param strict: 是否严格匹配偏好语言.当不存在偏好语言字幕但存在其他语言字幕时,是否返回其他字幕
         :param exclude_translated: 是否排除插件自身生成的机翻字幕（机翻字幕不能作为翻译源）
+        :param exclude_forced: 是否排除 forced 字幕（forced 只有部分台词，不能作为完整字幕源）
         :return: 元组 (是否存在, 检测到的语言, 文件名)
         """
         video_dir, video_name = os.path.split(video_file)
@@ -930,7 +1552,7 @@ class AiSubV2(_PluginBase):
         if prefer_langs and type(prefer_langs) == str:
             prefer_langs = [prefer_langs]
 
-        metadata_flags = ["default", "forced", "foreign", "sdh", "cc", "hi", "机翻"]
+        metadata_flags = SUBTITLE_METADATA_FLAGS
         if only_srt:
             subtitle_extensions = [".srt"]
         else:
@@ -983,6 +1605,9 @@ class AiSubV2(_PluginBase):
 
             # 机翻字幕是插件的输出结果，不能作为下一次翻译的源字幕
             if exclude_translated and "机翻" in metadata:
+                continue
+            # forced 字幕只有部分台词，不能作为完整字幕源
+            if exclude_forced and "forced" in metadata:
                 continue
 
             # 如果没有语言标记，跳过
@@ -1205,6 +1830,36 @@ class AiSubV2(_PluginBase):
                                             'model': 'ignore_if_chinese_exists',
                                             'label': '已存在中文字幕则跳过',
                                             'hint': '外挂或内嵌字幕中已检测到中文时，跳过该视频'
+                                        }
+                                    }
+                                ]
+                            },
+                            {
+                                'component': 'VCol',
+                                'props': {'cols': 12, 'md': 4},
+                                'content': [
+                                    {
+                                        'component': 'VSwitch',
+                                        'props': {
+                                            'model': 'ass_to_srt',
+                                            'label': 'ASS字幕转SRT',
+                                            'hint': '检测到外挂/内嵌 ASS/SSA 字幕时，额外生成同语言的 SRT 字幕'
+                                                    '（已存在同名 SRT 则跳过），兼容无法渲染 ASS 的播放器（如部分 Android TV）'
+                                        }
+                                    }
+                                ]
+                            },
+                            {
+                                'component': 'VCol',
+                                'props': {'cols': 12, 'md': 4},
+                                'content': [
+                                    {
+                                        'component': 'VSwitch',
+                                        'props': {
+                                            'model': 'vision_subtitle',
+                                            'label': '图像字幕AI识别',
+                                            'hint': '位图字幕（PGS/VobSub/DVB）或 ASS 矢量绘图用视觉模型识别并翻译成中文；'
+                                                    '需把下方大模型配置为支持图片输入的模型，会产生额外 token 消耗'
                                         }
                                     }
                                 ]
@@ -1491,6 +2146,8 @@ class AiSubV2(_PluginBase):
             "translate_preference": "english_first",
             "translate_zh": False,
             "ignore_if_chinese_exists": True,
+            "ass_to_srt": False,
+            "vision_subtitle": False,
             "enable_asr": True,
             "faster_whisper_model": "base",
             "proxy": True,

@@ -124,6 +124,15 @@ class EncodingTests(unittest.TestCase):
             doc = read_srt_file(path)
             self.assertEqual(doc.cues[0].text, "你好世界")
 
+    def test_utf16_bom(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "a.srt")
+            with open(path, "wb") as fh:
+                fh.write(SAMPLE.encode("utf-16"))
+            doc = read_srt_file(path)
+            self.assertEqual(len(doc.cues), 3)
+            self.assertEqual(doc.cues[0].text, "Hello world")
+
     def test_write_and_read_round_trip(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "in.srt")

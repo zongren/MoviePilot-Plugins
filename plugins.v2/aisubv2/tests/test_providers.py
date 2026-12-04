@@ -81,6 +81,55 @@ class ProviderTestCase(unittest.TestCase):
         self.assertEqual(kwargs["timeout"], timeout)
         self.assertEqual(kwargs["proxies"], proxies)
 
+    # -- multimodal (complete_images) -------------------------------------
+    def test_chat_complete_images(self):
+        provider = OpenAIChatProvider("https://api.deepseek.com", "sk-test", "vision-model")
+        with patch("requests.post") as post:
+            post.return_value = make_response(CHAT_PAYLOAD)
+            text = provider.complete_images("SYS", "USER", [b"\x89PNG-1", b"\x89PNG-2"])
+        self.assertEqual(text, "你好，世界")
+        body = post.call_args.kwargs["json"]
+        content = body["messages"][1]["content"]
+        self.assertEqual(content[0], {"type": "text", "text": "USER"})
+        self.assertEqual([part["type"] for part in content[1:]], ["image_url", "image_url"])
+        self.assertTrue(
+            content[1]["image_url"]["url"].startswith("data:image/png;base64,")
+        )
+
+    def test_responses_complete_images(self):
+        provider = OpenAIResponsesProvider(
+            "https://api.openai.com", "sk-test", "vision-model"
+        )
+        with patch("requests.post") as post:
+            post.return_value = make_response(RESPONSES_PAYLOAD)
+            text = provider.complete_images("SYS", "USER", [b"image-bytes"])
+        self.assertEqual(text, "第一段第二段")
+        body = post.call_args.kwargs["json"]
+        content = body["input"][0]["content"]
+        self.assertEqual(content[0], {"type": "input_text", "text": "USER"})
+        self.assertEqual(content[1]["type"], "input_image")
+        self.assertTrue(content[1]["image_url"].startswith("data:image/png;base64,"))
+
+    def test_anthropic_complete_images(self):
+        provider = AnthropicMessagesProvider(
+            "https://api.anthropic.com", "sk-test", "vision-model"
+        )
+        with patch("requests.post") as post:
+            post.return_value = make_response(ANTHROPIC_PAYLOAD)
+            text = provider.complete_images("SYS", "USER", [b"image-bytes"])
+        self.assertEqual(text, "你好，世界")
+        body = post.call_args.kwargs["json"]
+        content = body["messages"][0]["content"]
+        self.assertEqual(content[0]["type"], "image")
+        self.assertEqual(content[0]["source"]["type"], "base64")
+        self.assertEqual(content[0]["source"]["media_type"], "image/png")
+        self.assertEqual(content[1], {"type": "text", "text": "USER"})
+
+    def test_base_provider_requires_complete_images(self):
+        provider = BaseLLMProvider("https://x", "k", "m")
+        with self.assertRaises(NotImplementedError):
+            provider.complete_images("SYS", "USER", [])
+
     # -- openai_chat -------------------------------------------------------
     def test_chat_urls(self):
         payload = dict(CHAT_PAYLOAD)

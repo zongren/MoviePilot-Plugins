@@ -21,8 +21,9 @@ token 用量，``last_response`` 保存解析后的响应体。
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 import requests
 
@@ -48,6 +49,15 @@ class LLMUsage:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+
+
+def _image_base64(image: bytes) -> str:
+    return base64.b64encode(image).decode("ascii")
+
+
+def image_data_url(image: bytes, mime: str = "image/png") -> str:
+    """构造 ``data:image/png;base64,...``，供 OpenAI Chat/Responses 使用。"""
+    return f"data:{mime};base64,{_image_base64(image)}"
 
 
 class BaseLLMProvider:
@@ -160,62 +170,27 @@ class BaseLLMProvider:
     def complete(self, system: str, user: str) -> str:  # pragma: no cover - base
         raise NotImplementedError(f"{type(self).__name__} 未实现 complete()")
 
+    def complete_images(
+        self, system: str, user: str, images: Sequence[bytes]
+    ) -> str:  # pragma: no cover - base
+        """发送带图片的多模态请求，返回模型文本（供视觉字幕识别使用）。"""
+        raise NotImplementedError(f"{type(self).__name__} 未实现 complete_images()")
 
-class OpenAIChatProvider(BaseLLMProvider):
-    """OpenAI 兼容的 Chat Completions。"""
-
-    api_type = "openai_chat"
-    path = "/v1/chat/completions"
-
-    def complete(self, system: str, user: str) -> str:
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-        }
-        body = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-            "temperature": self.temperature,
-            "effort": self.reasoning_effort,
-            "max_tokens": self.max_tokens,
-        }
-        data = self._post(self.path, headers, body)
-
-        content = ""
+    # -- response helpers ---------------------------------------------------
+    @staticmethod
+    def _chat_text(data: dict) -> str:
         choices = data.get("choices")
         if isinstance(choices, list) and choices and isinstance(choices[0], dict):
             message = choices[0].get("message")
             if isinstance(message, dict):
                 text = message.get("content")
                 if isinstance(text, str):
-                    content = text
-        return content
+                    return text
+        return ""
 
-
-class OpenAIResponsesProvider(BaseLLMProvider):
-    """OpenAI Responses API。"""
-
-    api_type = "openai_responses"
-    path = "/v1/responses"
-
-    def complete(self, system: str, user: str) -> str:
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-        }
-        body = {
-            "model": self.model,
-            "instructions": system,
-            "input": user,
-            "reasoning": {"effort": self.reasoning_effort},
-            "max_output_tokens": self.max_tokens,
-        }
-        data = self._post(self.path, headers, body)
-
-        parts = []
+    @staticmethod
+    def _responses_text(data: dict) -> str:
+        parts: List[str] = []
         output = data.get("output")
         if isinstance(output, list):
             for entry in output:
@@ -239,6 +214,111 @@ class OpenAIResponsesProvider(BaseLLMProvider):
                 result = fallback
         return result
 
+    @staticmethod
+    def _anthropic_text(data: dict) -> str:
+        parts: List[str] = []
+        content = data.get("content")
+        if isinstance(content, list):
+            for entry in content:
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("type") != "text":
+                    continue
+                text = entry.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "".join(parts)
+
+
+class OpenAIChatProvider(BaseLLMProvider):
+    """OpenAI 兼容的 Chat Completions。"""
+
+    api_type = "openai_chat"
+    path = "/v1/chat/completions"
+
+    def complete(self, system: str, user: str) -> str:
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        body = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "temperature": self.temperature,
+            "effort": self.reasoning_effort,
+            "max_tokens": self.max_tokens,
+        }
+        data = self._post(self.path, headers, body)
+        return self._chat_text(data)
+
+    def complete_images(self, system: str, user: str, images) -> str:
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        content: List[Dict[str, Any]] = [{"type": "text", "text": user}]
+        for image in images:
+            content.append(
+                {"type": "image_url", "image_url": {"url": image_data_url(image)}}
+            )
+        body = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": content},
+            ],
+            "temperature": self.temperature,
+            "effort": self.reasoning_effort,
+            "max_tokens": self.max_tokens,
+        }
+        data = self._post(self.path, headers, body)
+        return self._chat_text(data)
+
+
+class OpenAIResponsesProvider(BaseLLMProvider):
+    """OpenAI Responses API。"""
+
+    api_type = "openai_responses"
+    path = "/v1/responses"
+
+    def complete(self, system: str, user: str) -> str:
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        body = {
+            "model": self.model,
+            "instructions": system,
+            "input": user,
+            "reasoning": {"effort": self.reasoning_effort},
+            "max_output_tokens": self.max_tokens,
+        }
+        data = self._post(self.path, headers, body)
+        return self._responses_text(data)
+
+    def complete_images(self, system: str, user: str, images) -> str:
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        content: List[Dict[str, Any]] = [{"type": "input_text", "text": user}]
+        for image in images:
+            content.append(
+                {"type": "input_image", "image_url": image_data_url(image)}
+            )
+        body = {
+            "model": self.model,
+            "instructions": system,
+            "input": [{"role": "user", "content": content}],
+            "reasoning": {"effort": self.reasoning_effort},
+            "max_output_tokens": self.max_tokens,
+        }
+        data = self._post(self.path, headers, body)
+        return self._responses_text(data)
+
 
 class AnthropicMessagesProvider(BaseLLMProvider):
     """Anthropic Messages API。"""
@@ -260,19 +340,36 @@ class AnthropicMessagesProvider(BaseLLMProvider):
             "effort": self.reasoning_effort,
         }
         data = self._post(self.path, headers, body)
+        return self._anthropic_text(data)
 
-        parts = []
-        content = data.get("content")
-        if isinstance(content, list):
-            for entry in content:
-                if not isinstance(entry, dict):
-                    continue
-                if entry.get("type") != "text":
-                    continue
-                text = entry.get("text")
-                if isinstance(text, str):
-                    parts.append(text)
-        return "".join(parts)
+    def complete_images(self, system: str, user: str, images) -> str:
+        headers = {
+            "x-api-key": self.api_key,
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+        }
+        content: List[Dict[str, Any]] = []
+        for image in images:
+            content.append(
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": _image_base64(image),
+                    },
+                }
+            )
+        content.append({"type": "text", "text": user})
+        body = {
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "system": system,
+            "messages": [{"role": "user", "content": content}],
+            "effort": self.reasoning_effort,
+        }
+        data = self._post(self.path, headers, body)
+        return self._anthropic_text(data)
 
 
 _PROVIDERS = {

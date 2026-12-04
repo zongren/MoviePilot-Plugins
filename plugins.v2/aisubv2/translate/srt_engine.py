@@ -97,6 +97,13 @@ def read_text_file(path: str) -> str:
         raw = fh.read()
     if raw.startswith(b"\xef\xbb\xbf"):
         raw = raw[3:]
+    # UTF-16 files are recognised by their BOM: a BOM-less ``gbk``/``latin-1``
+    # decode would otherwise "succeed" and produce mojibake.
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
     last_error: Optional[Exception] = None
     for encoding in ENCODINGS:
         try:
