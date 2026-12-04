@@ -278,8 +278,8 @@ class AiSubV2PluginConfigTest(unittest.TestCase):
         self.plugin = plugin_module.AiSubV2()
 
     # -- 1. version -------------------------------------------------------
-    def test_plugin_version_is_2_10_0(self):
-        self.assertEqual(plugin_module.AiSubV2.plugin_version, "2.10.0")
+    def test_plugin_version_is_2_10_1(self):
+        self.assertEqual(plugin_module.AiSubV2.plugin_version, "2.10.1")
 
     # -- 2. defaults + removed keys --------------------------------------
     def test_get_form_defaults_and_removed_keys(self):
