@@ -25,6 +25,7 @@ from config import (  # noqa: E402
     filter_expression_fps,
     is_transcoded_output,
     is_video_file,
+    iter_video_files,
     transcoded_output_base,
     normalize_path_list,
     parse_fps,
@@ -129,6 +130,32 @@ class PluginConfigTest(unittest.TestCase):
         config = PluginConfig.from_dict({"default_video_mode": "COPY"})
         self.assertEqual(config.default_video_mode, "copy")
         self.assertEqual(config.default_options().video_mode, "copy")
+
+    def test_scan_roots_parsing(self):
+        # 默认空列表：自动使用 MoviePilot 媒体库目录
+        self.assertEqual(PluginConfig.from_dict({}).scan_roots, [])
+        self.assertIn("scan_roots", PluginConfig.from_dict({}).to_dict())
+        # 列表 / 逗号 / 换行字符串都兼容，且去重
+        self.assertEqual(
+            PluginConfig.from_dict({"scan_roots": ["/medias/Movies", "/medias/TV"]}).scan_roots,
+            ["/medias/Movies", "/medias/TV"],
+        )
+        self.assertEqual(
+            PluginConfig.from_dict(
+                {"scan_roots": "/medias/Movies, /medias/TV\n/medias/Movies\n"}
+            ).scan_roots,
+            ["/medias/Movies", "/medias/TV"],
+        )
+        self.assertEqual(
+            PluginConfig.from_dict({"scan_roots": None}).scan_roots,
+            [],
+        )
+        # 往返序列化保持一致
+        config = PluginConfig.from_dict({"scan_roots": ["/a", "/b"]})
+        self.assertEqual(PluginConfig.from_dict(config.to_dict()).scan_roots, ["/a", "/b"])
+        # path_within_roots 便捷方法
+        self.assertTrue(config.path_within_roots("/a/movie.mkv", ["/a"]))
+        self.assertFalse(config.path_within_roots("/b/movie.mkv", ["/a"]))
 
 
 class JobOptionsTest(unittest.TestCase):
@@ -447,6 +474,33 @@ class FolderExpansionTest(unittest.TestCase):
         files, truncated = collect_video_files(str(self.season), limit=1)
         self.assertEqual(len(files), 1)
         self.assertTrue(truncated)
+
+    def test_iter_video_files_matches_collect_video_files(self):
+        # 无 exclude_suffix / 有 exclude_suffix 两种逻辑都必须与 collect_video_files 一致
+        collected, _ = collect_video_files(str(self.library))
+        self.assertEqual(list(iter_video_files(str(self.library))), collected)
+        collected, _ = collect_video_files(str(self.library), exclude_suffix=".transcoded")
+        self.assertEqual(
+            list(iter_video_files(str(self.library), exclude_suffix=".transcoded")),
+            collected,
+        )
+        # 非目录返回空生成器
+        self.assertEqual(list(iter_video_files(str(self.root / "missing"))), [])
+        self.assertEqual(list(iter_video_files(str(self.movie))), [])
+
+    def test_iter_video_files_is_stable_and_sorted(self):
+        files = list(iter_video_files(str(self.library)))
+        self.assertEqual(files, sorted(files))
+        names = [pathlib.Path(item).name for item in files]
+        self.assertEqual(
+            names,
+            ["movie.mkv", "S01E01.mp4", "S01E01.transcoded.mkv", "S01E02.MKV"],
+        )
+        # 只有当同目录内仍存在原片时才跳过插件输出
+        self.assertIn(
+            str(self.transcoded),
+            list(iter_video_files(str(self.season))),
+        )
 
     def test_expand_files_and_folders_with_deduplication(self):
         files, errors, truncated = expand_video_sources(

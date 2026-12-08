@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import pathlib
 import sys
+import tempfile
 import unittest
 from fractions import Fraction
 
@@ -16,7 +17,9 @@ if str(PLUGIN_ROOT) not in sys.path:
 
 from media import (  # noqa: E402
     MediaInfo,
+    MediaSummary,
     bit_depth_from_pix_fmt,
+    build_summary_command,
     format_bitrate,
     format_duration,
     format_size,
@@ -24,7 +27,9 @@ from media import (  # noqa: E402
     is_bitmap_subtitle,
     is_text_subtitle,
     parse_ffprobe_json,
+    parse_summary_json,
     probe,
+    probe_summary,
 )
 
 
@@ -169,6 +174,116 @@ class ParseFfprobeTest(unittest.TestCase):
     def test_probe_missing_file(self):
         info, error = probe("ffprobe", "/nonexistent/a.mkv")
         self.assertIsNone(info)
+        self.assertIn("文件不存在", error)
+
+
+def summary_payload() -> dict:
+    return {
+        "streams": [
+            {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "hevc",
+                "width": 3840,
+                "height": 2160,
+                "pix_fmt": "yuv420p10le",
+                "avg_frame_rate": "24000/1001",
+                "r_frame_rate": "24000/1001",
+                "color_transfer": "smpte2084",
+                "color_primaries": "bt2020",
+                "bit_rate": "18000000",
+            }
+        ],
+        "format": {
+            "format_name": "matroska,webm",
+            "duration": "3600.0",
+            "size": "9000000000",
+            "bit_rate": "20000000",
+        },
+    }
+
+
+class ParseSummaryTest(unittest.TestCase):
+    def test_full_sample(self):
+        summary = parse_summary_json(summary_payload(), "/media/movie.mkv")
+        self.assertIsInstance(summary, MediaSummary)
+        self.assertEqual(summary.path, "/media/movie.mkv")
+        self.assertEqual(summary.width, 3840)
+        self.assertEqual(summary.height, 2160)
+        self.assertEqual(summary.resolution, "3840x2160")
+        self.assertEqual(summary.codec, "hevc")
+        self.assertAlmostEqual(summary.fps, 23.976, places=3)
+        self.assertEqual(summary.fps_text, "23.976")
+        self.assertEqual(summary.bit_rate, 20000000)
+        self.assertEqual(summary.video_bit_rate, 18000000)
+        self.assertEqual(summary.size, 9000000000)
+        self.assertEqual(summary.duration, 3600.0)
+        self.assertEqual(summary.bit_depth, 10)
+        self.assertTrue(summary.hdr)
+        self.assertEqual(summary.container, "mkv")
+
+        data = summary.to_dict()
+        self.assertEqual(data["resolution"], "3840x2160")
+        self.assertEqual(data["duration"], 3600.0)
+        for key in (
+            "path", "width", "height", "resolution", "codec", "fps", "fps_text",
+            "bit_rate", "video_bit_rate", "size", "duration", "bit_depth", "hdr",
+            "container",
+        ):
+            self.assertIn(key, data)
+
+    def test_hdr_rule(self):
+        payload = summary_payload()
+        payload["streams"][0]["color_transfer"] = "bt709"
+        payload["streams"][0]["color_primaries"] = "bt709"
+        summary = parse_summary_json(payload, "/media/a.mkv")
+        self.assertFalse(summary.hdr)
+        # 仅 primaries=bt2020 也算 HDR
+        payload["streams"][0]["color_primaries"] = "bt2020"
+        self.assertTrue(parse_summary_json(payload, "/media/a.mkv").hdr)
+
+    def test_bit_rate_falls_back_to_video_stream(self):
+        payload = summary_payload()
+        del payload["format"]["bit_rate"]
+        summary = parse_summary_json(payload, "/media/a.mkv")
+        self.assertEqual(summary.bit_rate, 18000000)
+
+    def test_fps_falls_back_to_r_frame_rate(self):
+        payload = summary_payload()
+        payload["streams"][0]["avg_frame_rate"] = "0/0"
+        payload["streams"][0]["r_frame_rate"] = "25/1"
+        summary = parse_summary_json(payload, "/media/a.mkv")
+        self.assertEqual(summary.fps, 25.0)
+        self.assertEqual(summary.fps_text, "25")
+
+    def test_size_falls_back_to_file_size(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = pathlib.Path(temp) / "a.mkv"
+            path.write_bytes(b"x" * 321)
+            payload = summary_payload()
+            payload["format"]["size"] = "0"
+            summary = parse_summary_json(payload, str(path))
+            self.assertEqual(summary.size, 321)
+
+    def test_no_video_stream_raises(self):
+        with self.assertRaises(ValueError):
+            parse_summary_json({"streams": [{"codec_type": "audio"}]}, "/media/a.mkv")
+
+    def test_build_summary_command(self):
+        command = build_summary_command("ffprobe", "/media/-movie.mkv")
+        self.assertEqual(command[0], "ffprobe")
+        self.assertIn("-show_entries", command)
+        entries = command[command.index("-show_entries") + 1]
+        self.assertIn("format=", entries)
+        self.assertIn("stream=", entries)
+        self.assertIn("avg_frame_rate", entries)
+        self.assertIn("--", command)
+        self.assertEqual(command[-1], "/media/-movie.mkv")
+        self.assertEqual(command.index("--"), len(command) - 2)
+
+    def test_probe_summary_missing_file(self):
+        summary, error = probe_summary("ffprobe", "/nonexistent/a.mkv")
+        self.assertIsNone(summary)
         self.assertIn("文件不存在", error)
 
 

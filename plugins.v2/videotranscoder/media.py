@@ -373,6 +373,167 @@ def _container_from_format(format_name: str, path: str) -> str:
     return suffix or "unknown"
 
 
+@dataclass
+class MediaSummary:
+    """媒体库扫描用的轻量媒体摘要（只包含筛选/列表展示需要的字段）。"""
+
+    path: str = ""
+    width: int = 0
+    height: int = 0
+    codec: str = ""
+    fps: Optional[float] = None
+    fps_text: str = "-"
+    bit_rate: int = 0        # 整体码率：优先 format.bit_rate，缺失时回退视频流 bit_rate
+    video_bit_rate: int = 0  # 视频流 bit_rate（可能为 0）
+    size: int = 0
+    duration: float = 0.0
+    bit_depth: int = 8
+    hdr: bool = False
+    container: str = ""
+
+    @property
+    def resolution(self) -> str:
+        if self.width and self.height:
+            return f"{self.width}x{self.height}"
+        return "-"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "path": self.path,
+            "width": self.width,
+            "height": self.height,
+            "resolution": self.resolution,
+            "codec": self.codec,
+            "fps": self.fps,
+            "fps_text": self.fps_text,
+            "bit_rate": self.bit_rate,
+            "video_bit_rate": self.video_bit_rate,
+            "size": self.size,
+            "duration": round(self.duration, 3),
+            "bit_depth": self.bit_depth,
+            "hdr": self.hdr,
+            "container": self.container,
+        }
+
+
+# 轻量 ffprobe 汇总探测只请求筛选需要的字段，避免 -show_streams/-show_chapters 的开销
+SUMMARY_SHOW_ENTRIES = (
+    "format=duration,size,bit_rate,format_name:"
+    "stream=index,codec_type,codec_name,width,height,pix_fmt,avg_frame_rate,"
+    "r_frame_rate,bit_rate,color_transfer,color_primaries"
+)
+
+
+def build_summary_command(ffprobe_path: str, path: str) -> List[str]:
+    """构造轻量 ffprobe 摘要探测命令（``--`` 防止文件名以 ``-`` 开头）。"""
+    return [
+        ffprobe_path or "ffprobe",
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_entries",
+        SUMMARY_SHOW_ENTRIES,
+        "--",
+        str(path),
+    ]
+
+
+def parse_summary_json(payload: Dict[str, Any], path: str = "") -> MediaSummary:
+    """把轻量 ffprobe JSON 转成 :class:`MediaSummary`（便于单元测试）。"""
+    if not isinstance(payload, dict):
+        raise ValueError("ffprobe 返回数据格式无效")
+    streams = payload.get("streams")
+    streams = streams if isinstance(streams, list) else []
+    format_info = payload.get("format")
+    format_info = format_info if isinstance(format_info, dict) else {}
+
+    video_stream = next(
+        (item for item in streams if item.get("codec_type") == "video"), None
+    )
+    if not video_stream:
+        raise ValueError("文件中未找到视频流")
+
+    fps_fraction = _fps_fraction(video_stream.get("avg_frame_rate")) or _fps_fraction(
+        video_stream.get("r_frame_rate")
+    )
+    pix_fmt = str(video_stream.get("pix_fmt") or "")
+    transfer = str(video_stream.get("color_transfer") or "").lower()
+    primaries = str(video_stream.get("color_primaries") or "").lower()
+
+    video_bit_rate = _int(video_stream.get("bit_rate"))
+    bit_rate = _int(format_info.get("bit_rate"))
+    if bit_rate <= 0:
+        bit_rate = video_bit_rate
+
+    size = _int(format_info.get("size"))
+    if size <= 0 and path:
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            size = 0
+
+    duration = _float(format_info.get("duration"))
+    if duration <= 0:
+        duration = _float(video_stream.get("duration"))
+
+    return MediaSummary(
+        path=path,
+        width=_int(video_stream.get("width")),
+        height=_int(video_stream.get("height")),
+        codec=str(video_stream.get("codec_name") or ""),
+        fps=float(fps_fraction) if fps_fraction else None,
+        fps_text=fps_text(fps_fraction),
+        bit_rate=bit_rate,
+        video_bit_rate=video_bit_rate,
+        size=size,
+        duration=duration,
+        bit_depth=bit_depth_from_pix_fmt(pix_fmt),
+        hdr=transfer in {"smpte2084", "arib-std-b67"} or primaries == "bt2020",
+        container=_container_from_format(str(format_info.get("format_name") or ""), path),
+    )
+
+
+def probe_summary(
+    ffprobe_path: str,
+    path: str,
+    timeout: float = 20.0,
+    log: Any = None,
+) -> Tuple[Optional[MediaSummary], str]:
+    """调用 ffprobe 读取轻量媒体摘要；返回 ``(summary, error)``。"""
+    source = Path(str(path)).expanduser()
+    if not source.is_file():
+        return None, f"文件不存在：{source}"
+    command = build_summary_command(ffprobe_path, str(source))
+    try:
+        result = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            text=True,
+            errors="replace",
+        )
+    except FileNotFoundError:
+        return None, f"未找到 ffprobe：{ffprobe_path}"
+    except subprocess.TimeoutExpired:
+        return None, f"ffprobe 超时（{timeout:.0f} 秒）：{source}"
+    except OSError as err:
+        return None, f"执行 ffprobe 失败：{err}"
+    if result.returncode != 0:
+        message = (result.stderr or "").strip().splitlines()
+        detail = message[-1] if message else f"退出码 {result.returncode}"
+        return None, f"读取媒体信息失败：{detail}"
+    try:
+        payload = json.loads(result.stdout or "{}")
+    except json.JSONDecodeError as err:
+        return None, f"解析 ffprobe 输出失败：{err}"
+    try:
+        return parse_summary_json(payload, str(source)), ""
+    except ValueError as err:
+        return None, str(err)
+
+
 def parse_ffprobe_json(payload: Dict[str, Any], path: str = "") -> MediaInfo:
     """把 ffprobe JSON 转成 :class:`MediaInfo`（便于单元测试）。"""
     if not isinstance(payload, dict):

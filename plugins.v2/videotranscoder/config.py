@@ -16,7 +16,7 @@ import os
 from dataclasses import dataclass, field, fields
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 # ---------------------------------------------------------------------------
 # 常量
@@ -72,6 +72,14 @@ CUSTOM_WIDTH_LIMITS = (320, 7680)
 MAX_PATH_ITEMS = 200
 # 单次批量转码/解析的最大文件数；选择文件夹时会递归展开后再按此上限截断
 MAX_BATCH_JOBS = 200
+
+# 媒体库扫描（scan）相关常量
+SCAN_RESOLUTIONS = ("any", "480p", "720p", "1080p", "1440p", "2160p")
+SCAN_CODECS = ("h264", "hevc", "av1", "vp9", "other")
+SCAN_MAX_FILES = 20000        # 单次扫描最多探测的文件数
+SCAN_MAX_RESULTS = 2000       # 单次扫描最多返回的匹配数（达到后提前结束扫描）
+SCAN_WORKERS = 4              # ffprobe 并发数
+SCAN_PROBE_TIMEOUT = 20.0     # 单个文件 ffprobe 超时秒数
 
 # 帧率的精确分数表示，避免 23.976 被舍入成 23.98
 FPS_FRACTIONS = {
@@ -471,6 +479,8 @@ class PluginConfig:
     # 队列与安全
     keep_history: int = 100
     allowed_roots: List[str] = field(default_factory=lambda: ["/medias"])
+    # 媒体库扫描的根目录；为空时自动读取 MoviePilot 媒体库目录
+    scan_roots: List[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> "PluginConfig":
@@ -519,6 +529,7 @@ class PluginConfig:
             overwrite_existing=_as_bool(data.get("overwrite_existing"), False),
             keep_history=_as_int(data.get("keep_history"), 100, 10, 1000),
             allowed_roots=_as_str_list(data.get("allowed_roots")) or ["/medias"],
+            scan_roots=_as_str_list(data.get("scan_roots")),
         )
         if (
             not config.filename_suffix
@@ -553,6 +564,12 @@ class PluginConfig:
     @property
     def effective_allowed_roots(self) -> List[str]:
         return _as_str_list(self.allowed_roots) or ["/medias"]
+
+    def path_within_roots(
+        self, path: str, roots: Optional[Iterable[str]] = None
+    ) -> bool:
+        """判断路径是否位于允许的根目录内；默认使用本配置的允许根目录。"""
+        return path_within_roots(path, self.effective_allowed_roots if roots is None else roots)
 
     def default_options(self) -> JobOptions:
         """把插件默认值转换成一次任务参数。"""
@@ -680,26 +697,19 @@ def is_transcoded_output(name: str, suffix: str) -> bool:
     return transcoded_output_base(name, suffix) is not None
 
 
-def collect_video_files(
-    directory: str,
-    *,
-    exclude_suffix: str = "",
-    limit: int = MAX_BATCH_JOBS,
-) -> Tuple[List[str], bool]:
-    """递归收集目录内的视频文件。
+def iter_video_files(directory: str, *, exclude_suffix: str = "") -> Iterator[str]:
+    """递归产出目录内的视频文件绝对路径（排序稳定）。
 
-    返回 ``(files, truncated)``；``truncated`` 表示视频数量超过 ``limit`` 被截断。
-    结果按路径排序以保证稳定的队列顺序。
+    跳过逻辑与 :func:`collect_video_files` 一致：
 
-    ``exclude_suffix`` 用于避免对插件生成的转码输出重复转码，但只在**同目录内
-    仍存在原片**时跳过该输出：原片已被删除（例如开启了“成功后删除源文件”）时，
-    ``*.transcoded.mkv`` 就是当前唯一的媒体文件，应作为普通视频参与转码。
+    - 按目录名、文件名排序，保证不同文件系统的枚举顺序一致；
+    - ``exclude_suffix`` 用于避免对插件生成的转码输出重复转码，但只在**同目录内
+      仍存在原片**时跳过该输出：原片已被删除（例如开启了“成功后删除源文件”）时，
+      ``*.transcoded.mkv`` 就是当前唯一的媒体文件，应作为普通视频参与转码。
     """
     target = Path(str(directory)).expanduser()
     if not target.is_dir():
-        return [], False
-    files: List[str] = []
-    truncated = False
+        return
     for root, dirs, names in os.walk(str(target)):
         dirs.sort()
         video_names = sorted(name for name in names if is_video_file(name))
@@ -715,12 +725,30 @@ def collect_video_files(
                 output_base = transcoded_output_base(name, exclude_suffix)
                 if output_base and output_base in source_stems:
                     continue
-            if len(files) >= limit:
-                truncated = True
-                break
-            files.append(str(Path(root) / name))
-        if truncated:
+            yield str(Path(root) / name)
+
+
+def collect_video_files(
+    directory: str,
+    *,
+    exclude_suffix: str = "",
+    limit: int = MAX_BATCH_JOBS,
+) -> Tuple[List[str], bool]:
+    """递归收集目录内的视频文件。
+
+    返回 ``(files, truncated)``；``truncated`` 表示视频数量超过 ``limit`` 被截断。
+    结果按路径排序以保证稳定的队列顺序；跳过逻辑见 :func:`iter_video_files`。
+    """
+    target = Path(str(directory)).expanduser()
+    if not target.is_dir():
+        return [], False
+    files: List[str] = []
+    truncated = False
+    for path in iter_video_files(str(target), exclude_suffix=exclude_suffix):
+        if len(files) >= limit:
+            truncated = True
             break
+        files.append(path)
     return files, truncated
 
 

@@ -16,7 +16,13 @@ from app.log import logger
 from app.plugins import _PluginBase
 from app.schemas.types import NotificationType
 
-from .config import PluginConfig
+from .config import (
+    SCAN_MAX_FILES,
+    SCAN_MAX_RESULTS,
+    SCAN_WORKERS,
+    PluginConfig,
+)
+from .scanner import MediaScanner, detect_library_roots
 from .transcoder import TranscodeManager
 
 
@@ -29,6 +35,7 @@ class VideoTranscoder(_PluginBase):
     plugin_desc = (
         "将指定视频转码/压缩到目标编码、分辨率、帧率与质量；支持选择文件或文件夹"
         "（文件夹递归处理），也可复制原视频流只转码音频/字幕。"
+        "支持扫描媒体库/文件夹并按分辨率、帧率、码率筛选视频；"
         "优先使用 NVIDIA NVENC/NVDEC，显卡不支持的编码自动回退 CPU。"
     )
     # 插件图标
@@ -36,7 +43,7 @@ class VideoTranscoder(_PluginBase):
     # 主题色（NVIDIA 绿）
     plugin_color = "#76B900"
     # 插件版本
-    plugin_version = "1.1.4"
+    plugin_version = "1.2.0"
     # 插件作者
     plugin_author = "zongren"
     # 作者主页
@@ -52,6 +59,7 @@ class VideoTranscoder(_PluginBase):
         super().__init__()
         self._config = PluginConfig()
         self._manager: Optional[TranscodeManager] = None
+        self._scanner: Optional[MediaScanner] = None
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -60,6 +68,10 @@ class VideoTranscoder(_PluginBase):
         """加载配置并启动任务队列。"""
         self._config = PluginConfig.from_dict(config)
         try:
+            if self._scanner is None:
+                self._scanner = MediaScanner(
+                    config_getter=lambda: self._config, log=logger
+                )
             if self._manager is None:
                 self._manager = TranscodeManager(
                     config_getter=lambda: self._config,
@@ -81,12 +93,17 @@ class VideoTranscoder(_PluginBase):
             logger.error(f"视频转码插件初始化失败：{err}")
 
     def stop_service(self):
-        """停止任务队列（正在执行的任务会被中断，排队任务保留）。"""
+        """停止任务队列（正在执行的任务会被中断，排队任务保留）并停止媒体库扫描。"""
         try:
             if self._manager:
                 self._manager.stop()
         except Exception as err:  # pragma: no cover
             logger.error(f"视频转码插件停止失败：{err}")
+        try:
+            if self._scanner:
+                self._scanner.stop()
+        except Exception as err:  # pragma: no cover
+            logger.error(f"视频转码停止媒体库扫描失败：{err}")
 
     def get_state(self) -> bool:
         return bool(self._config.enabled and self._manager and self._manager.running)
@@ -674,6 +691,28 @@ class VideoTranscoder(_PluginBase):
                         ],
                     },
                     {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12},
+                                "content": [
+                                    {
+                                        "component": "VTextarea",
+                                        "props": {
+                                            "model": "scan_roots",
+                                            "label": "媒体库扫描根目录（可选）",
+                                            "rows": 2,
+                                            "placeholder": "/medias/Movies\n/medias/TV",
+                                            "hint": "每行一个绝对路径；留空时自动读取 MoviePilot 媒体库目录，读取失败时使用“允许的根目录”",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
                         "component": "VAlert",
                         "props": {
                             "type": "warning",
@@ -758,6 +797,34 @@ class VideoTranscoder(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
                 "summary": "清理已结束任务记录",
+            },
+            {
+                "path": "/scan/roots",
+                "endpoint": self.api_scan_roots,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "媒体库扫描目录",
+            },
+            {
+                "path": "/scan/start",
+                "endpoint": self.api_scan_start,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "开始媒体库扫描",
+            },
+            {
+                "path": "/scan/status",
+                "endpoint": self.api_scan_status,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "媒体库扫描进度与结果",
+            },
+            {
+                "path": "/scan/cancel",
+                "endpoint": self.api_scan_cancel,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "取消媒体库扫描",
             },
         ]
 
@@ -856,6 +923,67 @@ class VideoTranscoder(_PluginBase):
         except Exception as err:
             logger.error(f"视频转码清理任务失败：{err}")
             return {"success": False, "message": str(err)}
+
+    # ------------------------------------------------------------------
+    # 媒体库扫描 API
+    # ------------------------------------------------------------------
+    def api_scan_roots(self) -> Dict[str, Any]:
+        """返回自动检测的媒体库目录 + 插件配置的扫描目录。"""
+        if not self._scanner:
+            return self._not_ready()
+        try:
+            roots, warnings = detect_library_roots(self._config)
+            return {
+                "success": True,
+                "roots": roots,
+                "configured": list(self._config.scan_roots or []),
+                "allowed_roots": list(self._config.effective_allowed_roots),
+                "warnings": warnings,
+                "limits": {
+                    "max_files": SCAN_MAX_FILES,
+                    "max_results": SCAN_MAX_RESULTS,
+                    "workers": SCAN_WORKERS,
+                },
+            }
+        except Exception as err:
+            logger.error(f"视频转码读取媒体库扫描目录失败：{err}")
+            return {"success": False, "message": f"读取媒体库目录失败：{err}"}
+
+    def api_scan_start(self, payload: dict = None) -> Dict[str, Any]:
+        if not self._scanner:
+            return self._not_ready()
+        payload = payload or {}
+        try:
+            return self._scanner.start(payload.get("roots"), payload.get("filters"))
+        except Exception as err:
+            logger.error(f"视频转码开始媒体库扫描失败：{err}")
+            return {"success": False, "message": f"开始扫描失败：{err}"}
+
+    def api_scan_status(self, payload: dict = None) -> Dict[str, Any]:
+        if not self._scanner:
+            return self._not_ready()
+        payload = payload or {}
+        scan_id = str(payload.get("scan_id") or "")
+        include_rows = payload.get("include_rows")
+        if isinstance(include_rows, str):
+            include_rows = include_rows.strip().lower() in {"1", "true", "yes", "on"}
+        else:
+            include_rows = bool(include_rows)
+        try:
+            return self._scanner.status(scan_id, include_rows)
+        except Exception as err:
+            logger.error(f"视频转码读取媒体库扫描进度失败：{err}")
+            return {"success": False, "message": f"读取扫描进度失败：{err}"}
+
+    def api_scan_cancel(self, payload: dict = None) -> Dict[str, Any]:
+        if not self._scanner:
+            return self._not_ready()
+        scan_id = str((payload or {}).get("scan_id") or "")
+        try:
+            return self._scanner.cancel(scan_id)
+        except Exception as err:
+            logger.error(f"视频转码取消媒体库扫描失败：{err}")
+            return {"success": False, "message": f"取消扫描失败：{err}"}
 
     # ------------------------------------------------------------------
     # 通知 / 命令

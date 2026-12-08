@@ -95,15 +95,39 @@ class FakeManager:
         self.calls.append(("start",))
 
 
+class FakeScanner:
+    """媒体库扫描器桩：只记录委托调用。"""
+
+    def __init__(self):
+        self.calls = []
+
+    def start(self, roots, filters=None):
+        self.calls.append(("start", roots, filters))
+        return {"success": True, "scan_id": "a1b2c3", "message": "扫描已开始", "scan": {}}
+
+    def status(self, scan_id="", include_rows=False):
+        self.calls.append(("status", scan_id, include_rows))
+        return {"success": True, "scan": {"id": scan_id, "status": "completed"}}
+
+    def cancel(self, scan_id=""):
+        self.calls.append(("cancel", scan_id))
+        return {"success": True, "message": "正在停止扫描"}
+
+    def stop(self):
+        self.calls.append(("stop",))
+
+
 class MetadataTest(unittest.TestCase):
     def test_metadata(self):
         self.assertEqual(VideoTranscoder.plugin_name, "视频转码")
-        self.assertTrue(VideoTranscoder.plugin_version)
+        self.assertEqual(VideoTranscoder.plugin_version, "1.2.0")
         self.assertEqual(VideoTranscoder.plugin_config_prefix, "videotranscoder_")
         self.assertTrue(VideoTranscoder.plugin_icon.endswith(".png"))
         self.assertEqual(VideoTranscoder.plugin_author, "zongren")
         self.assertEqual(VideoTranscoder.auth_level, 1)
         self.assertTrue(VideoTranscoder.__doc__)
+        self.assertIn("媒体库", VideoTranscoder.plugin_desc)
+        self.assertIn("分辨率", VideoTranscoder.plugin_desc)
 
     def test_render_mode_and_dist_artifacts(self):
         mode, dist = VideoTranscoder.get_render_mode()
@@ -142,15 +166,24 @@ class FormTest(unittest.TestCase):
             "output_mode",
             "output_dir",
             "allowed_roots",
+            "scan_roots",
             "remove_source",
         ):
             self.assertIn(key, models)
         self.assertIn("enabled", model)
+        self.assertIn("scan_roots", model)
+        self.assertEqual(model["scan_roots"], [])
         self.assertEqual(model["default_codec"], "hevc")
         self.assertEqual(model["default_container"], "mkv")
         self.assertEqual(model["default_video_mode"], "encode")
         self.assertFalse(model["remove_source"])
         self.assertEqual(model["allowed_roots"], ["/medias"])
+
+        scan_roots_input = find_form_node(form, "scan_roots")
+        self.assertEqual(scan_roots_input["component"], "VTextarea")
+        self.assertIn("媒体库扫描根目录", scan_roots_input["props"]["label"])
+        self.assertEqual(scan_roots_input["props"]["rows"], 2)
+        self.assertIn("/medias/Movies", scan_roots_input["props"]["placeholder"])
 
         codec_select = find_form_node(form, "default_codec")
         values = {item["value"] for item in codec_select["props"]["items"]}
@@ -185,7 +218,9 @@ class ApiTest(unittest.TestCase):
     def setUp(self):
         self.plugin = VideoTranscoder()
         self.manager = FakeManager()
+        self.scanner = FakeScanner()
         self.plugin._manager = self.manager
+        self.plugin._scanner = self.scanner
 
     def test_api_routes(self):
         routes = {item["path"]: item for item in self.plugin.get_api()}
@@ -201,11 +236,22 @@ class ApiTest(unittest.TestCase):
                 "/job/retry",
                 "/job/remove",
                 "/jobs/clear",
+                "/scan/roots",
+                "/scan/start",
+                "/scan/status",
+                "/scan/cancel",
             },
         )
         self.assertEqual(routes["/jobs"]["methods"], ["GET"])
         self.assertEqual(routes["/jobs/add"]["methods"], ["POST"])
         self.assertEqual(routes["/capabilities"]["auth"], "bear")
+        self.assertEqual(routes["/scan/roots"]["methods"], ["GET"])
+        self.assertEqual(routes["/scan/start"]["methods"], ["POST"])
+        self.assertEqual(routes["/scan/status"]["methods"], ["POST"])
+        self.assertEqual(routes["/scan/cancel"]["methods"], ["POST"])
+        for path in ("/scan/roots", "/scan/start", "/scan/status", "/scan/cancel"):
+            self.assertEqual(routes[path]["auth"], "bear")
+            self.assertTrue(routes[path]["summary"])
 
     def test_api_delegates_to_manager(self):
         self.plugin.api_capabilities()
@@ -231,7 +277,48 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(self.plugin.api_retry_job({})["success"], False)
         self.assertEqual(self.plugin.api_remove_job({})["success"], False)
 
-    def test_api_not_ready(self):
+    def test_api_scan_delegates_to_scanner(self):
+        filters = {"min_resolution": "2160p", "min_bitrate": 10}
+        start = self.plugin.api_scan_start(
+            {"roots": ["/medias/Movies"], "filters": filters}
+        )
+        self.assertTrue(start["success"])
+        self.assertEqual(start["scan_id"], "a1b2c3")
+        self.assertIn(("start", ["/medias/Movies"], filters), self.scanner.calls)
+
+        status = self.plugin.api_scan_status({"scan_id": "a1b2c3", "include_rows": True})
+        self.assertTrue(status["success"])
+        self.assertIn(("status", "a1b2c3", True), self.scanner.calls)
+        # 字符串形式的 include_rows 也兼容
+        self.plugin.api_scan_status({"scan_id": "a1b2c3", "include_rows": "false"})
+        self.assertIn(("status", "a1b2c3", False), self.scanner.calls)
+
+        cancel = self.plugin.api_scan_cancel({"scan_id": "a1b2c3"})
+        self.assertTrue(cancel["success"])
+        self.assertIn(("cancel", "a1b2c3"), self.scanner.calls)
+
+    def test_api_scan_roots(self):
+        result = self.plugin.api_scan_roots()
+        self.assertTrue(result["success"])
+        self.assertIn("roots", result)
+        self.assertIn("warnings", result)
+        self.assertEqual(result["configured"], [])
+        self.assertEqual(result["allowed_roots"], ["/medias"])
+        self.assertEqual(result["limits"]["max_files"], 20000)
+        self.assertEqual(result["limits"]["max_results"], 2000)
+        self.assertEqual(result["limits"]["workers"], 4)
+        # 无 MoviePilot 环境时回退到 allowed_roots
+        if result["roots"]:
+            self.assertEqual(result["roots"][0]["source"], "allowed_roots")
+
+    def test_api_scan_not_ready(self):
+        plugin = VideoTranscoder()
+        self.assertEqual(plugin.api_scan_roots()["success"], False)
+        self.assertEqual(plugin.api_scan_start({})["success"], False)
+        self.assertEqual(plugin.api_scan_status({})["success"], False)
+        self.assertEqual(plugin.api_scan_cancel({})["success"], False)
+
+    def test_api_not_ready_without_manager(self):
         plugin = VideoTranscoder()
         self.assertEqual(plugin.api_capabilities()["success"], False)
         self.assertEqual(plugin.api_jobs()["success"], False)
@@ -248,8 +335,26 @@ class LifecycleTest(unittest.TestCase):
         self.plugin.init_plugin({"enabled": False})
         self.assertFalse(self.plugin.get_state())
         self.assertIsNotNone(self.plugin._manager)
+        self.assertIsNotNone(self.plugin._scanner)
+        self.assertFalse(self.plugin._scanner.running)
         self.plugin.stop_service()
         self.assertIsNotNone(self.plugin._manager)
+        self.assertIsNotNone(self.plugin._scanner)
+
+    def test_stop_service_stops_scanner(self):
+        self.plugin = VideoTranscoder()
+        self.plugin._manager = FakeManager()
+        self.plugin._scanner = FakeScanner()
+        self.plugin.stop_service()
+        self.assertIn(("stop",), self.plugin._manager.calls)
+        self.assertIn(("stop",), self.plugin._scanner.calls)
+
+    def test_init_plugin_keeps_existing_scanner(self):
+        self.plugin = VideoTranscoder()
+        scanner = FakeScanner()
+        self.plugin._scanner = scanner
+        self.plugin.init_plugin({"enabled": False})
+        self.assertIs(self.plugin._scanner, scanner)
 
     def test_notify_respects_switch(self):
         stubs.POSTED_MESSAGES.clear()

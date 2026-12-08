@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import FilePickerDialog from './FilePickerDialog.vue'
+import ScanDialog from './ScanDialog.vue'
 import {
   asArray,
   asNumber,
@@ -165,6 +166,7 @@ const probeLoading = ref(false)
 const submitting = ref(false)
 const actionJobId = ref('')
 const pickerOpen = ref(false)
+const scanOpen = ref(false)
 const autoRefresh = ref(true)
 const refreshing = ref(false)
 
@@ -408,6 +410,32 @@ function appendPickedPaths(picked) {
       type: 'info',
       text: '已添加文件夹路径，加入队列时会递归转码其中的视频；可点击“解析信息 / 预览方案”先查看展开结果。',
     }
+  }
+}
+
+// 媒体库筛选弹窗勾选结果 → 去重追加到转码目标路径列表
+function appendScannedPaths(picked) {
+  const merged = splitPathLines(pathsText.value)
+  const existing = new Set(merged)
+  let added = 0
+  for (const path of picked || []) {
+    const value = String(path || '').trim()
+    if (!value || existing.has(value)) continue
+    existing.add(value)
+    merged.push(value)
+    added += 1
+  }
+  if (!added) {
+    notice.value = { type: 'info', text: '所选文件已在转码列表中' }
+    return
+  }
+  pathsText.value = merged.join('\n')
+  probed.value = []
+  errors.probe = ''
+  notice.value = {
+    type: 'success',
+    text: `已从媒体库筛选结果添加 ${added} 个视频到转码列表（当前共 ${merged.length} 条）；`
+      + '可点击“加入转码队列”开始转码。',
   }
 }
 
@@ -774,7 +802,7 @@ onBeforeUnmount(() => {
           <VCardTitle class="text-subtitle-1">新建转码任务</VCardTitle>
           <VCardSubtitle>
             选择视频文件或文件夹，设置目标编码/分辨率/帧率后加入后台队列。文件夹会递归展开其中的视频。
-            当前已输入 {{ sourceCount }} 条路径。
+            也可从媒体库按分辨率/码率筛选后批量加入。当前已输入 {{ sourceCount }} 条路径。
           </VCardSubtitle>
         </VCardItem>
         <VDivider />
@@ -791,6 +819,9 @@ onBeforeUnmount(() => {
           <div class="vt-action-row">
             <VBtn prepend-icon="mdi-folder-open-outline" variant="tonal" @click="pickerOpen = true">
               选择视频/文件夹
+            </VBtn>
+            <VBtn prepend-icon="mdi-database-search-outline" variant="tonal" @click="scanOpen = true">
+              媒体库筛选
             </VBtn>
             <VBtn
               prepend-icon="mdi-magnify-scan"
@@ -1237,6 +1268,13 @@ onBeforeUnmount(() => {
       :api="api"
       :initial-path="pickerInitialPath"
       @confirm="appendPickedPaths"
+    />
+
+    <ScanDialog
+      v-model="scanOpen"
+      :api="api"
+      :plugin-id="pluginId"
+      @add="appendScannedPaths"
     />
   </div>
 </template>
