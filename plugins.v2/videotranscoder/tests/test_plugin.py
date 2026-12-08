@@ -120,7 +120,7 @@ class FakeScanner:
 class MetadataTest(unittest.TestCase):
     def test_metadata(self):
         self.assertEqual(VideoTranscoder.plugin_name, "视频转码")
-        self.assertEqual(VideoTranscoder.plugin_version, "1.2.0")
+        self.assertEqual(VideoTranscoder.plugin_version, "1.2.1")
         self.assertEqual(VideoTranscoder.plugin_config_prefix, "videotranscoder_")
         self.assertTrue(VideoTranscoder.plugin_icon.endswith(".png"))
         self.assertEqual(VideoTranscoder.plugin_author, "zongren")

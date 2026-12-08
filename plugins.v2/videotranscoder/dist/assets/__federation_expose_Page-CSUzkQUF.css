@@ -137,32 +137,32 @@
   gap: 8px;
 }
 
-.vt-page[data-v-91a69e67] {
+.vt-page[data-v-92528a88] {
   background: rgb(var(--v-theme-background));
   min-height: 100%;
 }
-.vt-toolbar[data-v-91a69e67] {
+.vt-toolbar[data-v-92528a88] {
   gap: 4px;
 }
-.vt-page-body[data-v-91a69e67] {
+.vt-page-body[data-v-92528a88] {
   padding: 18px;
 }
-.vt-cap-card[data-v-91a69e67] {
+.vt-cap-card[data-v-92528a88] {
   overflow: hidden;
 }
-.vt-kv[data-v-91a69e67] {
+.vt-kv[data-v-92528a88] {
   align-items: flex-start;
   display: flex;
   gap: 10px;
   margin-bottom: 10px;
 }
-.vt-kv-label[data-v-91a69e67] {
+.vt-kv-label[data-v-92528a88] {
   color: rgba(var(--v-theme-on-surface), 0.6);
   flex: 0 0 88px;
   font-size: 0.8rem;
   line-height: 26px;
 }
-.vt-kv-value[data-v-91a69e67] {
+.vt-kv-value[data-v-92528a88] {
   align-items: center;
   display: flex;
   flex-wrap: wrap;
@@ -171,75 +171,89 @@
   line-height: 26px;
   min-width: 0;
 }
-.vt-kv-value code[data-v-91a69e67] {
+.vt-kv-value code[data-v-92528a88] {
   background: rgba(var(--v-theme-on-surface), 0.06);
   border-radius: 4px;
   font-size: 0.78rem;
   padding: 1px 5px;
   word-break: break-all;
 }
-.vt-chips[data-v-91a69e67] {
+.vt-chips[data-v-92528a88] {
   gap: 4px;
 }
-.vt-notes[data-v-91a69e67] {
+.vt-notes[data-v-92528a88] {
   color: rgba(var(--v-theme-on-surface), 0.6);
   font-size: 0.78rem;
   line-height: 1.5;
 }
-.vt-note-item[data-v-91a69e67] {
+.vt-note-item[data-v-92528a88] {
   margin-right: 12px;
 }
-.vt-action-row[data-v-91a69e67] {
+.vt-action-row[data-v-92528a88] {
   align-items: center;
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
 }
-.vt-section-title[data-v-91a69e67] {
+.vt-section-title[data-v-92528a88] {
   font-size: 0.95rem;
   font-weight: 600;
   margin-bottom: 10px;
 }
-.vt-submit-row[data-v-91a69e67] {
+.vt-submit-row[data-v-92528a88] {
   align-items: center;
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
   margin-top: 16px;
 }
-.vt-plan-hint[data-v-91a69e67] {
+.vt-plan-hint[data-v-92528a88] {
   align-items: center;
   display: flex;
   font-size: 0.85rem;
 }
-.vt-probe-wrap[data-v-91a69e67],
-.vt-table-wrap[data-v-91a69e67] {
+.vt-probe-wrap[data-v-92528a88],
+.vt-table-wrap[data-v-92528a88] {
   border: 1px solid rgba(var(--v-theme-on-surface), 0.08);
   border-radius: 8px;
   overflow-x: auto;
 }
-.vt-probe-table th[data-v-91a69e67],
-.vt-jobs-table th[data-v-91a69e67] {
+.vt-probe-table th[data-v-92528a88],
+.vt-jobs-table th[data-v-92528a88] {
   font-size: 0.75rem;
   white-space: nowrap;
 }
-.vt-probe-table td[data-v-91a69e67],
-.vt-jobs-table td[data-v-91a69e67] {
+.vt-probe-table td[data-v-92528a88],
+.vt-jobs-table td[data-v-92528a88] {
   vertical-align: top;
 }
-.vt-path-cell[data-v-91a69e67] {
+.vt-path-cell[data-v-92528a88] {
   max-width: 420px;
 }
-.vt-path[data-v-91a69e67] {
+.vt-path[data-v-92528a88] {
   word-break: break-all;
 }
-.vt-queue-chips[data-v-91a69e67] {
+.vt-queue-chips[data-v-92528a88] {
   align-items: center;
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
 }
-.vt-empty[data-v-91a69e67] {
+.vt-queue-pager[data-v-92528a88] {
+  align-items: center;
+  border-top: 1px solid rgba(var(--v-theme-on-surface), 0.08);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 8px 12px;
+}
+.vt-page-size[data-v-92528a88] {
+  max-width: 140px;
+}
+.vt-queue-pagination[data-v-92528a88] {
+  margin-left: auto;
+}
+.vt-empty[data-v-92528a88] {
   align-items: center;
   display: flex;
   flex-direction: column;
@@ -247,23 +261,23 @@
   padding: 48px 16px;
   text-align: center;
 }
-.vt-row-actions[data-v-91a69e67] {
+.vt-row-actions[data-v-92528a88] {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
 }
-.vt-tooltip-list[data-v-91a69e67] {
+.vt-tooltip-list[data-v-92528a88] {
   max-width: 460px;
   white-space: normal;
 }
-.vt-footer[data-v-91a69e67] {
+.vt-footer[data-v-92528a88] {
   padding: 0 4px 8px;
 }
 @media (max-width: 960px) {
-.vt-page-body[data-v-91a69e67] {
+.vt-page-body[data-v-92528a88] {
     padding: 10px;
 }
-.vt-kv-label[data-v-91a69e67] {
+.vt-kv-label[data-v-92528a88] {
     flex-basis: 72px;
 }
 }

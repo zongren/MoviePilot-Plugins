@@ -2168,7 +2168,7 @@ return (_ctx, _cache) => {
 };
 const ScanDialog = /*#__PURE__*/_export_sfc(_sfc_main$1, [['__scopeId',"data-v-3980a029"]]);
 
-const {resolveComponent:_resolveComponent,createVNode:_createVNode,createElementVNode:_createElementVNode,toDisplayString:_toDisplayString,createTextVNode:_createTextVNode,withCtx:_withCtx,openBlock:_openBlock,createBlock:_createBlock,createCommentVNode:_createCommentVNode,unref:_unref,createElementBlock:_createElementBlock,Fragment:_Fragment,renderList:_renderList,mergeProps:_mergeProps} = await importShared('vue');
+const {resolveComponent:_resolveComponent,createVNode:_createVNode,createElementVNode:_createElementVNode,toDisplayString:_toDisplayString,createTextVNode:_createTextVNode,withCtx:_withCtx,openBlock:_openBlock,createBlock:_createBlock,createCommentVNode:_createCommentVNode,renderList:_renderList,Fragment:_Fragment,createElementBlock:_createElementBlock,unref:_unref,mergeProps:_mergeProps} = await importShared('vue');
 
 
 const _hoisted_1 = { class: "vt-page" };
@@ -2297,6 +2297,11 @@ const _hoisted_62 = {
   class: "text-medium-emphasis"
 };
 const _hoisted_63 = { class: "vt-row-actions" };
+const _hoisted_64 = {
+  key: 3,
+  class: "vt-queue-pager"
+};
+const _hoisted_65 = { class: "text-caption text-medium-emphasis" };
 
 const {computed,onBeforeUnmount,onMounted,reactive,ref,watch} = await importShared('vue');
 
@@ -2434,6 +2439,16 @@ const VIDEO_MODE_OPTIONS = [
   { title: '复制原视频流（不重新编码，可只转音频）', value: 'copy' },
 ];
 
+// 管理页标签页：默认第一个“运行环境与硬件加速”
+const TABS = [
+  { value: 'environment', title: '运行环境与硬件加速', icon: 'mdi-expansion-card' },
+  { value: 'create', title: '新建转码任务', icon: 'mdi-filmstrip-box-multiple' },
+  { value: 'jobs', title: '任务队列', icon: 'mdi-progress-clock' },
+];
+
+// 任务队列每页条数可选项（纯前端分页）
+const PAGE_SIZE_OPTIONS = [10, 20, 50, 100];
+
 const basePath = computed(() => `plugin/${props.pluginId}`);
 const options = reactive({ ...INITIAL_OPTIONS });
 const defaults = reactive({ ...INITIAL_OPTIONS });
@@ -2454,6 +2469,9 @@ const submitting = ref(false);
 const actionJobId = ref('');
 const pickerOpen = ref(false);
 const scanOpen = ref(false);
+const activeTab = ref('environment');
+const jobsPage = ref(1);
+const jobsPerPage = ref(20);
 const autoRefresh = ref(true);
 const refreshing = ref(false);
 
@@ -2496,6 +2514,24 @@ const inplaceReplace = computed(() => (
 ));
 const canSubmit = computed(() => providerEnabled.value && paths.value.length > 0 && !submitting.value);
 computed(() => jobs.value.some(job => ['queued', 'running'].includes(job.status)));
+
+// ---------------------------------------------------------------- 任务队列分页（纯前端）
+// 后端 /jobs 一次返回全部记录（keep_history 上限 1000），这里只对渲染做分页。
+const jobsPerPageSize = computed(() => Math.max(1, asNumber(jobsPerPage.value, 20)));
+const jobsPageCount = computed(() => Math.max(1, Math.ceil(jobs.value.length / jobsPerPageSize.value)));
+// 当前页经过收敛后的实际页码，避免数据刷新后越界出现空白页
+const jobsCurrentPage = computed(() => Math.min(Math.max(1, asNumber(jobsPage.value, 1)), jobsPageCount.value));
+const pagedJobs = computed(() => {
+  const start = (jobsCurrentPage.value - 1) * jobsPerPageSize.value;
+  return jobs.value.slice(start, start + jobsPerPageSize.value)
+});
+const jobsPageStart = computed(() => (jobs.value.length
+  ? (jobsCurrentPage.value - 1) * jobsPerPageSize.value + 1
+  : 0));
+const jobsPageEnd = computed(() => Math.min(
+  jobs.value.length,
+  jobsCurrentPage.value * jobsPerPageSize.value,
+));
 const selectedResolutionNeedsWidth = computed(() => options.resolution === 'custom');
 const selectedFpsNeedsCustom = computed(() => options.fps === 'custom');
 const SHORT_CODEC = { h264: 'H.264', hevc: 'H.265', av1: 'AV1', vp9: 'VP9' };
@@ -2876,6 +2912,16 @@ watch(() => options.fps, value => {
   if (value === 'custom' && !options.fps_custom) options.fps_custom = '23.976';
 });
 
+// 自动刷新/清理历史后任务数减少时，当前页码越界要自动收敛到最后一页
+watch(jobsPageCount, count => {
+  if (jobsPage.value > count) jobsPage.value = count;
+});
+
+// 切换每页条数后回到第一页
+watch(jobsPerPageSize, () => {
+  jobsPage.value = 1;
+});
+
 // ---------------------------------------------------------------- 生命周期
 onMounted(() => {
   loadJobs();
@@ -2899,6 +2945,8 @@ return (_ctx, _cache) => {
   const _component_VToolbar = _resolveComponent("VToolbar");
   const _component_VDivider = _resolveComponent("VDivider");
   const _component_VAlert = _resolveComponent("VAlert");
+  const _component_VTab = _resolveComponent("VTab");
+  const _component_VTabs = _resolveComponent("VTabs");
   const _component_VCardTitle = _resolveComponent("VCardTitle");
   const _component_VCardSubtitle = _resolveComponent("VCardSubtitle");
   const _component_VCardItem = _resolveComponent("VCardItem");
@@ -2908,6 +2956,7 @@ return (_ctx, _cache) => {
   const _component_VRow = _resolveComponent("VRow");
   const _component_VCardText = _resolveComponent("VCardText");
   const _component_VCard = _resolveComponent("VCard");
+  const _component_VWindowItem = _resolveComponent("VWindowItem");
   const _component_VTextarea = _resolveComponent("VTextarea");
   const _component_VTable = _resolveComponent("VTable");
   const _component_VSelect = _resolveComponent("VSelect");
@@ -2916,6 +2965,8 @@ return (_ctx, _cache) => {
   const _component_VExpansionPanelText = _resolveComponent("VExpansionPanelText");
   const _component_VExpansionPanel = _resolveComponent("VExpansionPanel");
   const _component_VExpansionPanels = _resolveComponent("VExpansionPanels");
+  const _component_VPagination = _resolveComponent("VPagination");
+  const _component_VWindow = _resolveComponent("VWindow");
 
   return (_openBlock(), _createElementBlock("div", _hoisted_1, [
     _createVNode(_component_VToolbar, {
@@ -2930,7 +2981,7 @@ return (_ctx, _cache) => {
           size: "28",
           class: "ms-3"
         }),
-        _cache[37] || (_cache[37] = _createElementVNode("div", { class: "text-h6 ms-3" }, "视频转码", -1)),
+        _cache[41] || (_cache[41] = _createElementVNode("div", { class: "text-h6 ms-3" }, "视频转码", -1)),
         (capsLoaded.value)
           ? (_openBlock(), _createBlock(_component_VChip, {
               key: 0,
@@ -2971,7 +3022,7 @@ return (_ctx, _cache) => {
           loading: refreshing.value || capsLoading.value,
           onClick: refreshAll
         }, {
-          default: _withCtx(() => [...(_cache[35] || (_cache[35] = [
+          default: _withCtx(() => [...(_cache[39] || (_cache[39] = [
             _createTextVNode(" 刷新 ", -1)
           ]))]),
           _: 1
@@ -2983,7 +3034,7 @@ return (_ctx, _cache) => {
               "prepend-icon": "mdi-cog-outline",
               onClick: _cache[1] || (_cache[1] = $event => (emit('switch')))
             }, {
-              default: _withCtx(() => [...(_cache[36] || (_cache[36] = [
+              default: _withCtx(() => [...(_cache[40] || (_cache[40] = [
                 _createTextVNode(" 配置 ", -1)
               ]))]),
               _: 1
@@ -3040,1415 +3091,1505 @@ return (_ctx, _cache) => {
             density: "compact",
             class: "mb-3"
           }, {
-            default: _withCtx(() => [...(_cache[38] || (_cache[38] = [
+            default: _withCtx(() => [...(_cache[42] || (_cache[42] = [
               _createTextVNode(" 插件尚未启用：请到“配置”页启用并保存，然后刷新本页。 ", -1)
             ]))]),
             _: 1
           }))
         : _createCommentVNode("", true),
-      _createVNode(_component_VCard, {
-        variant: "outlined",
-        class: "mb-4 vt-cap-card"
+      _createVNode(_component_VTabs, {
+        modelValue: activeTab.value,
+        "onUpdate:modelValue": _cache[4] || (_cache[4] = $event => ((activeTab).value = $event)),
+        color: "primary",
+        density: "comfortable",
+        "show-arrows": "",
+        class: "vt-tabs"
       }, {
         default: _withCtx(() => [
-          _createVNode(_component_VCardItem, null, {
-            prepend: _withCtx(() => [
-              _createVNode(_component_VIcon, {
-                icon: "mdi-expansion-card",
-                color: "primary"
-              })
-            ]),
-            append: _withCtx(() => [
-              _createVNode(_component_VBtn, {
-                variant: "tonal",
-                size: "small",
-                "prepend-icon": "mdi-radar",
-                loading: capsLoading.value,
-                disabled: capsLoading.value,
-                onClick: _cache[4] || (_cache[4] = $event => (loadCapabilities(true)))
+          (_openBlock(), _createElementBlock(_Fragment, null, _renderList(TABS, (tab) => {
+            return _createVNode(_component_VTab, {
+              key: tab.value,
+              value: tab.value,
+              class: "text-none"
+            }, {
+              default: _withCtx(() => [
+                _createVNode(_component_VIcon, {
+                  icon: tab.icon,
+                  size: "18",
+                  class: "me-2"
+                }, null, 8, ["icon"]),
+                _createElementVNode("span", null, _toDisplayString(tab.title), 1),
+                (tab.value === 'jobs' && summary.total)
+                  ? (_openBlock(), _createBlock(_component_VChip, {
+                      key: 0,
+                      size: "x-small",
+                      variant: "tonal",
+                      color: "primary",
+                      class: "ms-2"
+                    }, {
+                      default: _withCtx(() => [
+                        _createTextVNode(_toDisplayString(summary.total) + " ", 1),
+                        (summary.running)
+                          ? (_openBlock(), _createElementBlock(_Fragment, { key: 0 }, [
+                              _createTextVNode(" · 运行 " + _toDisplayString(summary.running), 1)
+                            ], 64))
+                          : _createCommentVNode("", true)
+                      ]),
+                      _: 1
+                    }))
+                  : _createCommentVNode("", true)
+              ]),
+              _: 2
+            }, 1032, ["value"])
+          }), 64))
+        ]),
+        _: 1
+      }, 8, ["modelValue"]),
+      _createVNode(_component_VDivider, { class: "mb-4" }),
+      _createVNode(_component_VWindow, {
+        modelValue: activeTab.value,
+        "onUpdate:modelValue": _cache[36] || (_cache[36] = $event => ((activeTab).value = $event)),
+        class: "vt-tab-window"
+      }, {
+        default: _withCtx(() => [
+          _createVNode(_component_VWindowItem, { value: "environment" }, {
+            default: _withCtx(() => [
+              _createVNode(_component_VCard, {
+                variant: "outlined",
+                class: "vt-cap-card"
               }, {
-                default: _withCtx(() => [...(_cache[41] || (_cache[41] = [
-                  _createTextVNode(" 重新检测 ", -1)
-                ]))]),
-                _: 1
-              }, 8, ["loading", "disabled"])
-            ]),
-            default: _withCtx(() => [
-              _createVNode(_component_VCardTitle, { class: "text-subtitle-1" }, {
-                default: _withCtx(() => [...(_cache[39] || (_cache[39] = [
-                  _createTextVNode("运行环境与硬件加速", -1)
-                ]))]),
-                _: 1
-              }),
-              _createVNode(_component_VCardSubtitle, null, {
-                default: _withCtx(() => [...(_cache[40] || (_cache[40] = [
-                  _createTextVNode(" ffmpeg / ffprobe 与 NVIDIA GPU 检测结果；插件以真实测试编码结果决定是否启用 NVENC。 ", -1)
-                ]))]),
-                _: 1
-              })
-            ]),
-            _: 1
-          }),
-          _createVNode(_component_VDivider),
-          _createVNode(_component_VCardText, null, {
-            default: _withCtx(() => [
-              (capsLoading.value)
-                ? (_openBlock(), _createBlock(_component_VProgressLinear, {
-                    key: 0,
-                    indeterminate: "",
-                    color: "primary",
-                    class: "mb-3"
-                  }))
-                : _createCommentVNode("", true),
-              (errors.caps)
-                ? (_openBlock(), _createBlock(_component_VAlert, {
-                    key: 1,
-                    type: "warning",
-                    variant: "tonal",
-                    density: "compact",
-                    class: "mb-3"
-                  }, {
+                default: _withCtx(() => [
+                  _createVNode(_component_VCardItem, null, {
+                    prepend: _withCtx(() => [
+                      _createVNode(_component_VIcon, {
+                        icon: "mdi-expansion-card",
+                        color: "primary"
+                      })
+                    ]),
                     append: _withCtx(() => [
                       _createVNode(_component_VBtn, {
+                        variant: "tonal",
                         size: "small",
-                        variant: "text",
-                        onClick: _cache[5] || (_cache[5] = $event => (loadCapabilities(false)))
+                        "prepend-icon": "mdi-radar",
+                        loading: capsLoading.value,
+                        disabled: capsLoading.value,
+                        onClick: _cache[5] || (_cache[5] = $event => (loadCapabilities(true)))
                       }, {
-                        default: _withCtx(() => [...(_cache[42] || (_cache[42] = [
-                          _createTextVNode("重试", -1)
+                        default: _withCtx(() => [...(_cache[45] || (_cache[45] = [
+                          _createTextVNode(" 重新检测 ", -1)
+                        ]))]),
+                        _: 1
+                      }, 8, ["loading", "disabled"])
+                    ]),
+                    default: _withCtx(() => [
+                      _createVNode(_component_VCardTitle, { class: "text-subtitle-1" }, {
+                        default: _withCtx(() => [...(_cache[43] || (_cache[43] = [
+                          _createTextVNode("运行环境与硬件加速", -1)
+                        ]))]),
+                        _: 1
+                      }),
+                      _createVNode(_component_VCardSubtitle, null, {
+                        default: _withCtx(() => [...(_cache[44] || (_cache[44] = [
+                          _createTextVNode(" ffmpeg / ffprobe 与 NVIDIA GPU 检测结果；插件以真实测试编码结果决定是否启用 NVENC。 ", -1)
                         ]))]),
                         _: 1
                       })
                     ]),
-                    default: _withCtx(() => [
-                      _createTextVNode(_toDisplayString(errors.caps) + " ", 1)
-                    ]),
-                    _: 1
-                  }))
-                : _createCommentVNode("", true),
-              _createVNode(_component_VRow, { dense: "" }, {
-                default: _withCtx(() => [
-                  _createVNode(_component_VCol, {
-                    cols: "12",
-                    md: "6"
-                  }, {
-                    default: _withCtx(() => [
-                      _createElementVNode("div", _hoisted_3, [
-                        _cache[43] || (_cache[43] = _createElementVNode("span", { class: "vt-kv-label" }, "ffmpeg", -1)),
-                        _createElementVNode("span", _hoisted_4, [
-                          _createElementVNode("code", null, _toDisplayString(ffmpegInfo.value.path || 'ffmpeg'), 1),
-                          _createVNode(_component_VChip, {
-                            size: "x-small",
-                            variant: "tonal",
-                            color: ffmpegInfo.value.available ? 'success' : 'error'
-                          }, {
-                            default: _withCtx(() => [
-                              _createTextVNode(_toDisplayString(ffmpegInfo.value.available ? ffmpegVersion.value : '不可用'), 1)
-                            ]),
-                            _: 1
-                          }, 8, ["color"])
-                        ])
-                      ]),
-                      _createElementVNode("div", _hoisted_5, [
-                        _cache[44] || (_cache[44] = _createElementVNode("span", { class: "vt-kv-label" }, "ffprobe", -1)),
-                        _createElementVNode("span", _hoisted_6, [
-                          _createElementVNode("code", null, _toDisplayString(ffprobeInfo.value.path || 'ffprobe'), 1),
-                          _createVNode(_component_VChip, {
-                            size: "x-small",
-                            variant: "tonal",
-                            color: ffprobeInfo.value.available ? 'success' : 'error'
-                          }, {
-                            default: _withCtx(() => [
-                              _createTextVNode(_toDisplayString(ffprobeInfo.value.available ? ffprobeVersion.value : '不可用'), 1)
-                            ]),
-                            _: 1
-                          }, 8, ["color"])
-                        ])
-                      ]),
-                      _createElementVNode("div", _hoisted_7, [
-                        _cache[45] || (_cache[45] = _createElementVNode("span", { class: "vt-kv-label" }, "硬件解码", -1)),
-                        _createElementVNode("span", _hoisted_8, [
-                          _createVNode(_component_VChip, {
-                            size: "x-small",
-                            variant: "tonal",
-                            color: (caps.value.hwaccels || []).includes('cuda') ? 'success' : 'info'
-                          }, {
-                            default: _withCtx(() => [
-                              _createTextVNode(_toDisplayString((caps.value.hwaccels || []).includes('cuda') ? 'NVDEC 可用' : 'CPU 解码'), 1)
-                            ]),
-                            _: 1
-                          }, 8, ["color"])
-                        ])
-                      ]),
-                      _createElementVNode("div", _hoisted_9, [
-                        _cache[46] || (_cache[46] = _createElementVNode("span", { class: "vt-kv-label" }, "检测时间", -1)),
-                        _createElementVNode("span", _hoisted_10, _toDisplayString(detectedAt.value ? _unref(formatTime)(detectedAt.value) : '-'), 1)
-                      ])
-                    ]),
                     _: 1
                   }),
-                  _createVNode(_component_VCol, {
-                    cols: "12",
-                    md: "6"
-                  }, {
+                  _createVNode(_component_VDivider),
+                  _createVNode(_component_VCardText, null, {
                     default: _withCtx(() => [
-                      _createElementVNode("div", _hoisted_11, [
-                        _cache[47] || (_cache[47] = _createElementVNode("span", { class: "vt-kv-label" }, "NVIDIA GPU", -1)),
-                        _createElementVNode("span", _hoisted_12, [
-                          (gpuDevices.value.length)
-                            ? (_openBlock(), _createElementBlock(_Fragment, { key: 0 }, [
-                                _createElementVNode("strong", null, _toDisplayString(gpuName.value), 1),
-                                (gpuDevices.value[0]?.driver)
-                                  ? (_openBlock(), _createElementBlock("span", _hoisted_13, " · 驱动 " + _toDisplayString(gpuDevices.value[0].driver), 1))
-                                  : _createCommentVNode("", true),
-                                (gpuDevices.value[0]?.memory)
-                                  ? (_openBlock(), _createElementBlock("span", _hoisted_14, " · " + _toDisplayString(gpuDevices.value[0].memory), 1))
-                                  : _createCommentVNode("", true)
-                              ], 64))
-                            : (_openBlock(), _createElementBlock("span", _hoisted_15, _toDisplayString(gpuName.value), 1))
-                        ])
-                      ]),
-                      _createElementVNode("div", _hoisted_16, [
-                        _cache[48] || (_cache[48] = _createElementVNode("span", { class: "vt-kv-label" }, "NVENC 编码", -1)),
-                        _createElementVNode("span", _hoisted_17, [
-                          (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(nvencChips.value, (item) => {
-                            return (_openBlock(), _createBlock(_component_VTooltip, {
-                              key: item.codec,
-                              location: "top"
-                            }, {
-                              activator: _withCtx(({ props: tooltipProps }) => [
-                                _createVNode(_component_VChip, _mergeProps({ ref_for: true }, tooltipProps, {
-                                  size: "x-small",
-                                  variant: "tonal",
-                                  color: item.available ? 'success' : 'default'
-                                }), {
-                                  default: _withCtx(() => [
-                                    _createTextVNode(_toDisplayString(item.label) + _toDisplayString(item.available ? (item.tenBit ? ' 8/10-bit' : ' 8-bit') : ' 不可用'), 1)
-                                  ]),
-                                  _: 2
-                                }, 1040, ["color"])
+                      (capsLoading.value)
+                        ? (_openBlock(), _createBlock(_component_VProgressLinear, {
+                            key: 0,
+                            indeterminate: "",
+                            color: "primary",
+                            class: "mb-3"
+                          }))
+                        : _createCommentVNode("", true),
+                      (errors.caps)
+                        ? (_openBlock(), _createBlock(_component_VAlert, {
+                            key: 1,
+                            type: "warning",
+                            variant: "tonal",
+                            density: "compact",
+                            class: "mb-3"
+                          }, {
+                            append: _withCtx(() => [
+                              _createVNode(_component_VBtn, {
+                                size: "small",
+                                variant: "text",
+                                onClick: _cache[6] || (_cache[6] = $event => (loadCapabilities(false)))
+                              }, {
+                                default: _withCtx(() => [...(_cache[46] || (_cache[46] = [
+                                  _createTextVNode("重试", -1)
+                                ]))]),
+                                _: 1
+                              })
+                            ]),
+                            default: _withCtx(() => [
+                              _createTextVNode(_toDisplayString(errors.caps) + " ", 1)
+                            ]),
+                            _: 1
+                          }))
+                        : _createCommentVNode("", true),
+                      _createVNode(_component_VRow, { dense: "" }, {
+                        default: _withCtx(() => [
+                          _createVNode(_component_VCol, {
+                            cols: "12",
+                            md: "6"
+                          }, {
+                            default: _withCtx(() => [
+                              _createElementVNode("div", _hoisted_3, [
+                                _cache[47] || (_cache[47] = _createElementVNode("span", { class: "vt-kv-label" }, "ffmpeg", -1)),
+                                _createElementVNode("span", _hoisted_4, [
+                                  _createElementVNode("code", null, _toDisplayString(ffmpegInfo.value.path || 'ffmpeg'), 1),
+                                  _createVNode(_component_VChip, {
+                                    size: "x-small",
+                                    variant: "tonal",
+                                    color: ffmpegInfo.value.available ? 'success' : 'error'
+                                  }, {
+                                    default: _withCtx(() => [
+                                      _createTextVNode(_toDisplayString(ffmpegInfo.value.available ? ffmpegVersion.value : '不可用'), 1)
+                                    ]),
+                                    _: 1
+                                  }, 8, ["color"])
+                                ])
                               ]),
-                              default: _withCtx(() => [
-                                _createTextVNode(" " + _toDisplayString(item.reason), 1)
+                              _createElementVNode("div", _hoisted_5, [
+                                _cache[48] || (_cache[48] = _createElementVNode("span", { class: "vt-kv-label" }, "ffprobe", -1)),
+                                _createElementVNode("span", _hoisted_6, [
+                                  _createElementVNode("code", null, _toDisplayString(ffprobeInfo.value.path || 'ffprobe'), 1),
+                                  _createVNode(_component_VChip, {
+                                    size: "x-small",
+                                    variant: "tonal",
+                                    color: ffprobeInfo.value.available ? 'success' : 'error'
+                                  }, {
+                                    default: _withCtx(() => [
+                                      _createTextVNode(_toDisplayString(ffprobeInfo.value.available ? ffprobeVersion.value : '不可用'), 1)
+                                    ]),
+                                    _: 1
+                                  }, 8, ["color"])
+                                ])
                               ]),
-                              _: 2
-                            }, 1024))
-                          }), 128))
-                        ])
-                      ]),
-                      _createElementVNode("div", _hoisted_18, [
-                        _cache[49] || (_cache[49] = _createElementVNode("span", { class: "vt-kv-label" }, "CPU 编码", -1)),
-                        _createElementVNode("span", _hoisted_19, [
-                          (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(cpuChips.value, (item) => {
-                            return (_openBlock(), _createBlock(_component_VChip, {
-                              key: item.codec,
-                              size: "x-small",
-                              variant: "tonal",
-                              color: item.available ? 'info' : 'default'
-                            }, {
-                              default: _withCtx(() => [
-                                _createTextVNode(_toDisplayString(item.codec) + " · " + _toDisplayString(item.encoder), 1)
+                              _createElementVNode("div", _hoisted_7, [
+                                _cache[49] || (_cache[49] = _createElementVNode("span", { class: "vt-kv-label" }, "硬件解码", -1)),
+                                _createElementVNode("span", _hoisted_8, [
+                                  _createVNode(_component_VChip, {
+                                    size: "x-small",
+                                    variant: "tonal",
+                                    color: (caps.value.hwaccels || []).includes('cuda') ? 'success' : 'info'
+                                  }, {
+                                    default: _withCtx(() => [
+                                      _createTextVNode(_toDisplayString((caps.value.hwaccels || []).includes('cuda') ? 'NVDEC 可用' : 'CPU 解码'), 1)
+                                    ]),
+                                    _: 1
+                                  }, 8, ["color"])
+                                ])
                               ]),
-                              _: 2
-                            }, 1032, ["color"]))
-                          }), 128))
-                        ])
-                      ])
+                              _createElementVNode("div", _hoisted_9, [
+                                _cache[50] || (_cache[50] = _createElementVNode("span", { class: "vt-kv-label" }, "检测时间", -1)),
+                                _createElementVNode("span", _hoisted_10, _toDisplayString(detectedAt.value ? _unref(formatTime)(detectedAt.value) : '-'), 1)
+                              ])
+                            ]),
+                            _: 1
+                          }),
+                          _createVNode(_component_VCol, {
+                            cols: "12",
+                            md: "6"
+                          }, {
+                            default: _withCtx(() => [
+                              _createElementVNode("div", _hoisted_11, [
+                                _cache[51] || (_cache[51] = _createElementVNode("span", { class: "vt-kv-label" }, "NVIDIA GPU", -1)),
+                                _createElementVNode("span", _hoisted_12, [
+                                  (gpuDevices.value.length)
+                                    ? (_openBlock(), _createElementBlock(_Fragment, { key: 0 }, [
+                                        _createElementVNode("strong", null, _toDisplayString(gpuName.value), 1),
+                                        (gpuDevices.value[0]?.driver)
+                                          ? (_openBlock(), _createElementBlock("span", _hoisted_13, " · 驱动 " + _toDisplayString(gpuDevices.value[0].driver), 1))
+                                          : _createCommentVNode("", true),
+                                        (gpuDevices.value[0]?.memory)
+                                          ? (_openBlock(), _createElementBlock("span", _hoisted_14, " · " + _toDisplayString(gpuDevices.value[0].memory), 1))
+                                          : _createCommentVNode("", true)
+                                      ], 64))
+                                    : (_openBlock(), _createElementBlock("span", _hoisted_15, _toDisplayString(gpuName.value), 1))
+                                ])
+                              ]),
+                              _createElementVNode("div", _hoisted_16, [
+                                _cache[52] || (_cache[52] = _createElementVNode("span", { class: "vt-kv-label" }, "NVENC 编码", -1)),
+                                _createElementVNode("span", _hoisted_17, [
+                                  (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(nvencChips.value, (item) => {
+                                    return (_openBlock(), _createBlock(_component_VTooltip, {
+                                      key: item.codec,
+                                      location: "top"
+                                    }, {
+                                      activator: _withCtx(({ props: tooltipProps }) => [
+                                        _createVNode(_component_VChip, _mergeProps({ ref_for: true }, tooltipProps, {
+                                          size: "x-small",
+                                          variant: "tonal",
+                                          color: item.available ? 'success' : 'default'
+                                        }), {
+                                          default: _withCtx(() => [
+                                            _createTextVNode(_toDisplayString(item.label) + _toDisplayString(item.available ? (item.tenBit ? ' 8/10-bit' : ' 8-bit') : ' 不可用'), 1)
+                                          ]),
+                                          _: 2
+                                        }, 1040, ["color"])
+                                      ]),
+                                      default: _withCtx(() => [
+                                        _createTextVNode(" " + _toDisplayString(item.reason), 1)
+                                      ]),
+                                      _: 2
+                                    }, 1024))
+                                  }), 128))
+                                ])
+                              ]),
+                              _createElementVNode("div", _hoisted_18, [
+                                _cache[53] || (_cache[53] = _createElementVNode("span", { class: "vt-kv-label" }, "CPU 编码", -1)),
+                                _createElementVNode("span", _hoisted_19, [
+                                  (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(cpuChips.value, (item) => {
+                                    return (_openBlock(), _createBlock(_component_VChip, {
+                                      key: item.codec,
+                                      size: "x-small",
+                                      variant: "tonal",
+                                      color: item.available ? 'info' : 'default'
+                                    }, {
+                                      default: _withCtx(() => [
+                                        _createTextVNode(_toDisplayString(item.codec) + " · " + _toDisplayString(item.encoder), 1)
+                                      ]),
+                                      _: 2
+                                    }, 1032, ["color"]))
+                                  }), 128))
+                                ])
+                              ])
+                            ]),
+                            _: 1
+                          })
+                        ]),
+                        _: 1
+                      }),
+                      (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(capWarnings.value, (warning, index) => {
+                        return (_openBlock(), _createBlock(_component_VAlert, {
+                          key: `warn-${index}`,
+                          type: "warning",
+                          variant: "tonal",
+                          density: "compact",
+                          class: "mt-2",
+                          text: warning
+                        }, null, 8, ["text"]))
+                      }), 128)),
+                      (capNotes.value.length)
+                        ? (_openBlock(), _createElementBlock("div", _hoisted_20, [
+                            _createVNode(_component_VIcon, {
+                              icon: "mdi-information-outline",
+                              size: "16",
+                              class: "me-1"
+                            }),
+                            (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(capNotes.value, (note, index) => {
+                              return (_openBlock(), _createElementBlock("span", {
+                                key: `note-${index}`,
+                                class: "vt-note-item"
+                              }, _toDisplayString(note), 1))
+                            }), 128))
+                          ]))
+                        : _createCommentVNode("", true)
                     ]),
                     _: 1
                   })
-                ]),
-                _: 1
-              }),
-              (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(capWarnings.value, (warning, index) => {
-                return (_openBlock(), _createBlock(_component_VAlert, {
-                  key: `warn-${index}`,
-                  type: "warning",
-                  variant: "tonal",
-                  density: "compact",
-                  class: "mt-2",
-                  text: warning
-                }, null, 8, ["text"]))
-              }), 128)),
-              (capNotes.value.length)
-                ? (_openBlock(), _createElementBlock("div", _hoisted_20, [
-                    _createVNode(_component_VIcon, {
-                      icon: "mdi-information-outline",
-                      size: "16",
-                      class: "me-1"
-                    }),
-                    (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(capNotes.value, (note, index) => {
-                      return (_openBlock(), _createElementBlock("span", {
-                        key: `note-${index}`,
-                        class: "vt-note-item"
-                      }, _toDisplayString(note), 1))
-                    }), 128))
-                  ]))
-                : _createCommentVNode("", true)
-            ]),
-            _: 1
-          })
-        ]),
-        _: 1
-      }),
-      _createVNode(_component_VCard, {
-        variant: "outlined",
-        class: "mb-4"
-      }, {
-        default: _withCtx(() => [
-          _createVNode(_component_VCardItem, null, {
-            prepend: _withCtx(() => [
-              _createVNode(_component_VIcon, {
-                icon: "mdi-filmstrip-box-multiple",
-                color: "primary"
-              })
-            ]),
-            default: _withCtx(() => [
-              _createVNode(_component_VCardTitle, { class: "text-subtitle-1" }, {
-                default: _withCtx(() => [...(_cache[50] || (_cache[50] = [
-                  _createTextVNode("新建转码任务", -1)
-                ]))]),
-                _: 1
-              }),
-              _createVNode(_component_VCardSubtitle, null, {
-                default: _withCtx(() => [
-                  _createTextVNode(" 选择视频文件或文件夹，设置目标编码/分辨率/帧率后加入后台队列。文件夹会递归展开其中的视频。 也可从媒体库按分辨率/码率筛选后批量加入。当前已输入 " + _toDisplayString(sourceCount.value) + " 条路径。 ", 1)
                 ]),
                 _: 1
               })
             ]),
             _: 1
           }),
-          _createVNode(_component_VDivider),
-          _createVNode(_component_VCardText, null, {
+          _createVNode(_component_VWindowItem, { value: "create" }, {
             default: _withCtx(() => [
-              _createVNode(_component_VTextarea, {
-                modelValue: pathsText.value,
-                "onUpdate:modelValue": _cache[6] || (_cache[6] = $event => ((pathsText).value = $event)),
-                label: "视频文件/文件夹绝对路径（每行一个）",
-                placeholder: "/medias/Movies/示例 (2024)\n/medias/TV/示例剧/Season 01",
-                rows: "3",
-                "auto-grow": "",
-                "hide-details": "",
-                class: "mb-2"
-              }, null, 8, ["modelValue"]),
-              _createElementVNode("div", _hoisted_21, [
-                _createVNode(_component_VBtn, {
-                  "prepend-icon": "mdi-folder-open-outline",
-                  variant: "tonal",
-                  onClick: _cache[7] || (_cache[7] = $event => (pickerOpen.value = true))
-                }, {
-                  default: _withCtx(() => [...(_cache[51] || (_cache[51] = [
-                    _createTextVNode(" 选择视频/文件夹 ", -1)
-                  ]))]),
-                  _: 1
-                }),
-                _createVNode(_component_VBtn, {
-                  "prepend-icon": "mdi-database-search-outline",
-                  variant: "tonal",
-                  onClick: _cache[8] || (_cache[8] = $event => (scanOpen.value = true))
-                }, {
-                  default: _withCtx(() => [...(_cache[52] || (_cache[52] = [
-                    _createTextVNode(" 媒体库筛选 ", -1)
-                  ]))]),
-                  _: 1
-                }),
-                _createVNode(_component_VBtn, {
-                  "prepend-icon": "mdi-magnify-scan",
-                  variant: "tonal",
-                  loading: probeLoading.value,
-                  disabled: !paths.value.length || probeLoading.value,
-                  onClick: probePaths
-                }, {
-                  default: _withCtx(() => [...(_cache[53] || (_cache[53] = [
-                    _createTextVNode(" 解析信息 / 预览方案 ", -1)
-                  ]))]),
-                  _: 1
-                }, 8, ["loading", "disabled"]),
-                _createVNode(_component_VBtn, {
-                  variant: "text",
-                  "prepend-icon": "mdi-eraser",
-                  disabled: !paths.value.length && !probed.value.length,
-                  onClick: clearPaths
-                }, {
-                  default: _withCtx(() => [...(_cache[54] || (_cache[54] = [
-                    _createTextVNode(" 清空 ", -1)
-                  ]))]),
-                  _: 1
-                }, 8, ["disabled"]),
-                _createVNode(_component_VSpacer),
-                _cache[55] || (_cache[55] = _createElementVNode("span", { class: "text-caption text-medium-emphasis" }, " 支持视频文件或文件夹（递归处理其中的视频）；路径必须位于插件“允许的根目录”内 ", -1))
-              ]),
-              (errors.probe)
-                ? (_openBlock(), _createBlock(_component_VAlert, {
-                    key: 0,
-                    type: "warning",
-                    variant: "tonal",
-                    density: "compact",
-                    class: "mt-2"
-                  }, {
-                    default: _withCtx(() => [
-                      _createTextVNode(_toDisplayString(errors.probe), 1)
-                    ]),
-                    _: 1
-                  }))
-                : _createCommentVNode("", true),
-              (probed.value.length)
-                ? (_openBlock(), _createElementBlock("div", _hoisted_22, [
-                    _createVNode(_component_VTable, {
-                      density: "compact",
-                      hover: "",
-                      class: "vt-probe-table"
-                    }, {
-                      default: _withCtx(() => [
-                        _cache[58] || (_cache[58] = _createElementVNode("thead", null, [
-                          _createElementVNode("tr", null, [
-                            _createElementVNode("th", { class: "text-start" }, "文件"),
-                            _createElementVNode("th", { class: "text-start" }, "源信息"),
-                            _createElementVNode("th", { class: "text-start" }, "预计方案"),
-                            _createElementVNode("th", { class: "text-start" }, "输出"),
-                            _createElementVNode("th", {
-                              class: "text-start",
-                              style: {"width":"64px"}
-                            }, "操作")
-                          ])
-                        ], -1)),
-                        _createElementVNode("tbody", null, [
-                          (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(probed.value, (item) => {
-                            return (_openBlock(), _createElementBlock("tr", {
-                              key: item.path
-                            }, [
-                              _createElementVNode("td", _hoisted_23, [
-                                _createElementVNode("div", _hoisted_24, _toDisplayString(_unref(baseName)(item.path)), 1),
-                                _createElementVNode("div", _hoisted_25, _toDisplayString(item.path), 1)
-                              ]),
-                              _createElementVNode("td", null, [
-                                (item.ok && item.media)
-                                  ? (_openBlock(), _createElementBlock(_Fragment, { key: 0 }, [
-                                      _createElementVNode("div", _hoisted_26, _toDisplayString(item.media.video?.resolution || '-') + " · " + _toDisplayString(item.media.video?.codec || '-') + " · " + _toDisplayString(item.media.video?.fps_text || '-') + " fps · " + _toDisplayString(item.media.video?.bit_depth || '-') + "-bit ", 1),
-                                      _createElementVNode("div", _hoisted_27, [
-                                        _createTextVNode(_toDisplayString(item.media.duration_text) + " · " + _toDisplayString(item.media.size_text) + " ", 1),
-                                        (item.media.hdr)
-                                          ? (_openBlock(), _createBlock(_component_VChip, {
-                                              key: 0,
-                                              size: "x-small",
-                                              color: "warning",
-                                              variant: "tonal",
-                                              class: "ms-1"
-                                            }, {
-                                              default: _withCtx(() => [...(_cache[56] || (_cache[56] = [
-                                                _createTextVNode("HDR", -1)
-                                              ]))]),
-                                              _: 1
-                                            }))
-                                          : _createCommentVNode("", true),
-                                        (item.media.dolby_vision)
-                                          ? (_openBlock(), _createBlock(_component_VChip, {
-                                              key: 1,
-                                              size: "x-small",
-                                              color: "warning",
-                                              variant: "tonal",
-                                              class: "ms-1"
-                                            }, {
-                                              default: _withCtx(() => [...(_cache[57] || (_cache[57] = [
-                                                _createTextVNode("DV", -1)
-                                              ]))]),
-                                              _: 1
-                                            }))
-                                          : _createCommentVNode("", true)
-                                      ]),
-                                      (item.media.warnings?.length)
-                                        ? (_openBlock(), _createElementBlock("div", _hoisted_28, _toDisplayString(item.media.warnings.join('；')), 1))
-                                        : _createCommentVNode("", true)
-                                    ], 64))
-                                  : (_openBlock(), _createElementBlock("span", _hoisted_29, _toDisplayString(item.message), 1))
-                              ]),
-                              _createElementVNode("td", null, [
-                                (item.ok)
-                                  ? (_openBlock(), _createElementBlock(_Fragment, { key: 0 }, [
-                                      (item.plan_error)
-                                        ? (_openBlock(), _createElementBlock("div", _hoisted_30, _toDisplayString(item.plan_error), 1))
-                                        : (_openBlock(), _createElementBlock(_Fragment, { key: 1 }, [
-                                            _createElementVNode("div", _hoisted_31, _toDisplayString(item.plan?.summary || '-'), 1),
-                                            (item.plan?.fallback_reason)
-                                              ? (_openBlock(), _createElementBlock("div", _hoisted_32, _toDisplayString(item.plan.fallback_reason), 1))
-                                              : _createCommentVNode("", true)
-                                          ], 64))
-                                    ], 64))
-                                  : (_openBlock(), _createElementBlock("span", _hoisted_33, "-"))
-                              ]),
-                              _createElementVNode("td", _hoisted_34, [
-                                (item.dest)
-                                  ? (_openBlock(), _createElementBlock("div", _hoisted_35, _toDisplayString(item.dest), 1))
-                                  : _createCommentVNode("", true),
-                                (item.dest_error)
-                                  ? (_openBlock(), _createElementBlock("div", _hoisted_36, _toDisplayString(item.dest_error), 1))
-                                  : _createCommentVNode("", true),
-                                (!item.dest)
-                                  ? (_openBlock(), _createElementBlock("span", _hoisted_37, "-"))
-                                  : _createCommentVNode("", true)
-                              ]),
-                              _createElementVNode("td", null, [
-                                _createVNode(_component_VBtn, {
-                                  icon: "mdi-close",
-                                  size: "x-small",
-                                  variant: "text",
-                                  title: "移除",
-                                  onClick: $event => (removeProbedPath(item))
-                                }, null, 8, ["onClick"])
-                              ])
-                            ]))
-                          }), 128))
-                        ])
-                      ]),
-                      _: 1
-                    })
-                  ]))
-                : _createCommentVNode("", true),
-              _createVNode(_component_VDivider, { class: "my-4" }),
-              _cache[64] || (_cache[64] = _createElementVNode("div", { class: "vt-section-title" }, "输出参数", -1)),
-              _createVNode(_component_VRow, { dense: "" }, {
+              _createVNode(_component_VCard, { variant: "outlined" }, {
                 default: _withCtx(() => [
-                  _createVNode(_component_VCol, {
-                    cols: "12",
-                    sm: "6",
-                    md: "2"
-                  }, {
-                    default: _withCtx(() => [
-                      _createVNode(_component_VSelect, {
-                        modelValue: options.container,
-                        "onUpdate:modelValue": _cache[9] || (_cache[9] = $event => ((options.container) = $event)),
-                        items: CONTAINER_OPTIONS,
-                        label: "容器",
-                        density: "compact",
-                        "hide-details": ""
-                      }, null, 8, ["modelValue"])
+                  _createVNode(_component_VCardItem, null, {
+                    prepend: _withCtx(() => [
+                      _createVNode(_component_VIcon, {
+                        icon: "mdi-filmstrip-box-multiple",
+                        color: "primary"
+                      })
                     ]),
-                    _: 1
-                  }),
-                  _createVNode(_component_VCol, {
-                    cols: "12",
-                    sm: "6",
-                    md: "4"
-                  }, {
                     default: _withCtx(() => [
-                      _createVNode(_component_VSelect, {
-                        modelValue: options.video_mode,
-                        "onUpdate:modelValue": _cache[10] || (_cache[10] = $event => ((options.video_mode) = $event)),
-                        items: VIDEO_MODE_OPTIONS,
-                        label: "视频处理",
-                        density: "compact",
-                        "hide-details": ""
-                      }, null, 8, ["modelValue"])
-                    ]),
-                    _: 1
-                  }),
-                  (!copyVideo.value)
-                    ? (_openBlock(), _createBlock(_component_VCol, {
-                        key: 0,
-                        cols: "12",
-                        sm: "6",
-                        md: "3"
-                      }, {
-                        default: _withCtx(() => [
-                          _createVNode(_component_VSelect, {
-                            modelValue: options.codec,
-                            "onUpdate:modelValue": _cache[11] || (_cache[11] = $event => ((options.codec) = $event)),
-                            items: codecItems.value,
-                            label: "视频编码",
-                            density: "compact",
-                            "hide-details": ""
-                          }, null, 8, ["modelValue", "items"])
-                        ]),
-                        _: 1
-                      }))
-                    : _createCommentVNode("", true),
-                  (!copyVideo.value)
-                    ? (_openBlock(), _createBlock(_component_VCol, {
-                        key: 1,
-                        cols: "12",
-                        sm: "6",
-                        md: "3"
-                      }, {
-                        default: _withCtx(() => [
-                          _createVNode(_component_VSelect, {
-                            modelValue: options.quality_mode,
-                            "onUpdate:modelValue": _cache[12] || (_cache[12] = $event => ((options.quality_mode) = $event)),
-                            items: QUALITY_MODE_OPTIONS,
-                            label: "质量模式",
-                            density: "compact",
-                            "hide-details": ""
-                          }, null, 8, ["modelValue"])
-                        ]),
-                        _: 1
-                      }))
-                    : _createCommentVNode("", true)
-                ]),
-                _: 1
-              }),
-              (!copyVideo.value)
-                ? (_openBlock(), _createElementBlock(_Fragment, { key: 2 }, [
-                    _createVNode(_component_VRow, {
-                      dense: "",
-                      class: "mt-1"
-                    }, {
-                      default: _withCtx(() => [
-                        _createVNode(_component_VCol, {
-                          cols: "6",
-                          sm: "3",
-                          md: "2"
-                        }, {
-                          default: _withCtx(() => [
-                            _createVNode(_component_VTextField, {
-                              modelValue: options.quality,
-                              "onUpdate:modelValue": _cache[13] || (_cache[13] = $event => ((options.quality) = $event)),
-                              modelModifiers: { number: true },
-                              label: qualityLabel.value,
-                              type: "number",
-                              density: "compact",
-                              "hide-details": "",
-                              hint: qualityHint.value
-                            }, null, 8, ["modelValue", "label", "hint"])
-                          ]),
-                          _: 1
-                        }),
-                        _createVNode(_component_VCol, {
-                          cols: "12",
-                          sm: "6",
-                          md: "2"
-                        }, {
-                          default: _withCtx(() => [
-                            _createVNode(_component_VSelect, {
-                              modelValue: options.preset,
-                              "onUpdate:modelValue": _cache[14] || (_cache[14] = $event => ((options.preset) = $event)),
-                              items: PRESET_OPTIONS,
-                              label: "速度预设",
-                              density: "compact",
-                              "hide-details": ""
-                            }, null, 8, ["modelValue"])
-                          ]),
-                          _: 1
-                        }),
-                        _createVNode(_component_VCol, {
-                          cols: "12",
-                          sm: "6",
-                          md: "3"
-                        }, {
-                          default: _withCtx(() => [
-                            _createVNode(_component_VSelect, {
-                              modelValue: options.resolution,
-                              "onUpdate:modelValue": _cache[15] || (_cache[15] = $event => ((options.resolution) = $event)),
-                              items: RESOLUTION_OPTIONS,
-                              label: "分辨率",
-                              density: "compact",
-                              "hide-details": ""
-                            }, null, 8, ["modelValue"])
-                          ]),
-                          _: 1
-                        }),
-                        (selectedResolutionNeedsWidth.value)
-                          ? (_openBlock(), _createBlock(_component_VCol, {
-                              key: 0,
-                              cols: "12",
-                              sm: "6",
-                              md: "2"
-                            }, {
-                              default: _withCtx(() => [
-                                _createVNode(_component_VTextField, {
-                                  modelValue: options.custom_width,
-                                  "onUpdate:modelValue": _cache[16] || (_cache[16] = $event => ((options.custom_width) = $event)),
-                                  modelModifiers: { number: true },
-                                  label: "自定义宽度（px）",
-                                  type: "number",
-                                  density: "compact",
-                                  "hide-details": "",
-                                  min: "320",
-                                  max: "7680"
-                                }, null, 8, ["modelValue"])
-                              ]),
-                              _: 1
-                            }))
-                          : _createCommentVNode("", true),
-                        _createVNode(_component_VCol, {
-                          cols: "12",
-                          sm: "6",
-                          md: "3"
-                        }, {
-                          default: _withCtx(() => [
-                            _createVNode(_component_VSelect, {
-                              modelValue: options.fps,
-                              "onUpdate:modelValue": _cache[17] || (_cache[17] = $event => ((options.fps) = $event)),
-                              items: FPS_OPTIONS,
-                              label: "目标帧率",
-                              density: "compact",
-                              "hide-details": ""
-                            }, null, 8, ["modelValue"])
-                          ]),
-                          _: 1
-                        })
-                      ]),
-                      _: 1
-                    }),
-                    _createVNode(_component_VRow, {
-                      dense: "",
-                      class: "mt-1"
-                    }, {
-                      default: _withCtx(() => [
-                        (selectedFpsNeedsCustom.value)
-                          ? (_openBlock(), _createBlock(_component_VCol, {
-                              key: 0,
-                              cols: "12",
-                              sm: "6",
-                              md: "2"
-                            }, {
-                              default: _withCtx(() => [
-                                _createVNode(_component_VTextField, {
-                                  modelValue: options.fps_custom,
-                                  "onUpdate:modelValue": _cache[18] || (_cache[18] = $event => ((options.fps_custom) = $event)),
-                                  label: "自定义帧率",
-                                  placeholder: "23.976 或 24000/1001",
-                                  density: "compact",
-                                  "hide-details": ""
-                                }, null, 8, ["modelValue"])
-                              ]),
-                              _: 1
-                            }))
-                          : _createCommentVNode("", true),
-                        _createVNode(_component_VCol, {
-                          cols: "12",
-                          sm: "6",
-                          md: "3"
-                        }, {
-                          default: _withCtx(() => [
-                            _createVNode(_component_VSelect, {
-                              modelValue: options.pixel_format,
-                              "onUpdate:modelValue": _cache[19] || (_cache[19] = $event => ((options.pixel_format) = $event)),
-                              items: PIXEL_FORMAT_OPTIONS,
-                              label: "像素位深",
-                              density: "compact",
-                              "hide-details": ""
-                            }, null, 8, ["modelValue"])
-                          ]),
-                          _: 1
-                        }),
-                        _createVNode(_component_VCol, {
-                          cols: "12",
-                          sm: "6",
-                          md: "3"
-                        }, {
-                          default: _withCtx(() => [
-                            _createVNode(_component_VSelect, {
-                              modelValue: options.hdr,
-                              "onUpdate:modelValue": _cache[20] || (_cache[20] = $event => ((options.hdr) = $event)),
-                              items: HDR_OPTIONS,
-                              label: "HDR 处理",
-                              density: "compact",
-                              "hide-details": ""
-                            }, null, 8, ["modelValue"])
-                          ]),
-                          _: 1
-                        })
-                      ]),
-                      _: 1
-                    })
-                  ], 64))
-                : _createCommentVNode("", true),
-              (copyVideo.value)
-                ? (_openBlock(), _createBlock(_component_VAlert, {
-                    key: 3,
-                    type: "info",
-                    variant: "tonal",
-                    density: "compact",
-                    class: "mt-3"
-                  }, {
-                    default: _withCtx(() => [
-                      _createElementVNode("div", _hoisted_38, [
-                        _createVNode(_component_VIcon, {
-                          icon: "mdi-content-copy",
-                          size: "18",
-                          class: "me-1"
-                        }),
-                        _cache[59] || (_cache[59] = _createTextVNode(" 已选择复制原视频流：视频不重新编码，分辨率/帧率/位深/HDR/编码器等设置不会生效；音频、字幕与容器仍按下方设置处理。 ", -1))
-                      ])
-                    ]),
-                    _: 1
-                  }))
-                : _createCommentVNode("", true),
-              _createVNode(_component_VRow, {
-                dense: "",
-                class: "mt-1"
-              }, {
-                default: _withCtx(() => [
-                  _createVNode(_component_VCol, {
-                    cols: "12",
-                    sm: "6",
-                    md: "2"
-                  }, {
-                    default: _withCtx(() => [
-                      _createVNode(_component_VSelect, {
-                        modelValue: options.audio_codec,
-                        "onUpdate:modelValue": _cache[21] || (_cache[21] = $event => ((options.audio_codec) = $event)),
-                        items: AUDIO_CODEC_OPTIONS,
-                        label: "音频编码",
-                        density: "compact",
-                        "hide-details": ""
-                      }, null, 8, ["modelValue"])
-                    ]),
-                    _: 1
-                  }),
-                  _createVNode(_component_VCol, {
-                    cols: "6",
-                    sm: "3",
-                    md: "2"
-                  }, {
-                    default: _withCtx(() => [
-                      _createVNode(_component_VTextField, {
-                        modelValue: options.audio_bitrate,
-                        "onUpdate:modelValue": _cache[22] || (_cache[22] = $event => ((options.audio_bitrate) = $event)),
-                        modelModifiers: { number: true },
-                        label: "音频码率（kbps）",
-                        type: "number",
-                        density: "compact",
-                        "hide-details": "",
-                        min: "32",
-                        max: "640"
-                      }, null, 8, ["modelValue"])
-                    ]),
-                    _: 1
-                  }),
-                  _createVNode(_component_VCol, {
-                    cols: "6",
-                    sm: "3",
-                    md: "2"
-                  }, {
-                    default: _withCtx(() => [
-                      _createVNode(_component_VSelect, {
-                        modelValue: options.audio_streams,
-                        "onUpdate:modelValue": _cache[23] || (_cache[23] = $event => ((options.audio_streams) = $event)),
-                        items: AUDIO_STREAM_OPTIONS,
-                        label: "音轨",
-                        density: "compact",
-                        "hide-details": ""
-                      }, null, 8, ["modelValue"])
-                    ]),
-                    _: 1
-                  }),
-                  _createVNode(_component_VCol, {
-                    cols: "12",
-                    sm: "6",
-                    md: "3"
-                  }, {
-                    default: _withCtx(() => [
-                      _createVNode(_component_VSelect, {
-                        modelValue: options.subtitle_mode,
-                        "onUpdate:modelValue": _cache[24] || (_cache[24] = $event => ((options.subtitle_mode) = $event)),
-                        items: SUBTITLE_OPTIONS,
-                        label: "字幕",
-                        density: "compact",
-                        "hide-details": ""
-                      }, null, 8, ["modelValue"])
-                    ]),
-                    _: 1
-                  })
-                ]),
-                _: 1
-              }),
-              _createVNode(_component_VExpansionPanels, {
-                variant: "accordion",
-                class: "mt-3"
-              }, {
-                default: _withCtx(() => [
-                  _createVNode(_component_VExpansionPanel, null, {
-                    default: _withCtx(() => [
-                      _createVNode(_component_VExpansionPanelTitle, null, {
-                        default: _withCtx(() => [
-                          _createVNode(_component_VIcon, {
-                            icon: "mdi-tune",
-                            size: "18",
-                            class: "me-2"
-                          }),
-                          _createTextVNode(" 高级选项：" + _toDisplayString(copyVideo.value ? '输出位置 / 安全开关' : '加速策略 / 输出位置 / 安全开关'), 1)
-                        ]),
+                      _createVNode(_component_VCardTitle, { class: "text-subtitle-1" }, {
+                        default: _withCtx(() => [...(_cache[54] || (_cache[54] = [
+                          _createTextVNode("新建转码任务", -1)
+                        ]))]),
                         _: 1
                       }),
-                      _createVNode(_component_VExpansionPanelText, null, {
+                      _createVNode(_component_VCardSubtitle, null, {
                         default: _withCtx(() => [
-                          _createVNode(_component_VRow, { dense: "" }, {
+                          _createTextVNode(" 选择视频文件或文件夹，设置目标编码/分辨率/帧率后加入后台队列。文件夹会递归展开其中的视频。 也可从媒体库按分辨率/码率筛选后批量加入。当前已输入 " + _toDisplayString(sourceCount.value) + " 条路径。 ", 1)
+                        ]),
+                        _: 1
+                      })
+                    ]),
+                    _: 1
+                  }),
+                  _createVNode(_component_VDivider),
+                  _createVNode(_component_VCardText, null, {
+                    default: _withCtx(() => [
+                      _createVNode(_component_VTextarea, {
+                        modelValue: pathsText.value,
+                        "onUpdate:modelValue": _cache[7] || (_cache[7] = $event => ((pathsText).value = $event)),
+                        label: "视频文件/文件夹绝对路径（每行一个）",
+                        placeholder: "/medias/Movies/示例 (2024)\n/medias/TV/示例剧/Season 01",
+                        rows: "3",
+                        "auto-grow": "",
+                        "hide-details": "",
+                        class: "mb-2"
+                      }, null, 8, ["modelValue"]),
+                      _createElementVNode("div", _hoisted_21, [
+                        _createVNode(_component_VBtn, {
+                          "prepend-icon": "mdi-folder-open-outline",
+                          variant: "tonal",
+                          onClick: _cache[8] || (_cache[8] = $event => (pickerOpen.value = true))
+                        }, {
+                          default: _withCtx(() => [...(_cache[55] || (_cache[55] = [
+                            _createTextVNode(" 选择视频/文件夹 ", -1)
+                          ]))]),
+                          _: 1
+                        }),
+                        _createVNode(_component_VBtn, {
+                          "prepend-icon": "mdi-database-search-outline",
+                          variant: "tonal",
+                          onClick: _cache[9] || (_cache[9] = $event => (scanOpen.value = true))
+                        }, {
+                          default: _withCtx(() => [...(_cache[56] || (_cache[56] = [
+                            _createTextVNode(" 媒体库筛选 ", -1)
+                          ]))]),
+                          _: 1
+                        }),
+                        _createVNode(_component_VBtn, {
+                          "prepend-icon": "mdi-magnify-scan",
+                          variant: "tonal",
+                          loading: probeLoading.value,
+                          disabled: !paths.value.length || probeLoading.value,
+                          onClick: probePaths
+                        }, {
+                          default: _withCtx(() => [...(_cache[57] || (_cache[57] = [
+                            _createTextVNode(" 解析信息 / 预览方案 ", -1)
+                          ]))]),
+                          _: 1
+                        }, 8, ["loading", "disabled"]),
+                        _createVNode(_component_VBtn, {
+                          variant: "text",
+                          "prepend-icon": "mdi-eraser",
+                          disabled: !paths.value.length && !probed.value.length,
+                          onClick: clearPaths
+                        }, {
+                          default: _withCtx(() => [...(_cache[58] || (_cache[58] = [
+                            _createTextVNode(" 清空 ", -1)
+                          ]))]),
+                          _: 1
+                        }, 8, ["disabled"]),
+                        _createVNode(_component_VSpacer),
+                        _cache[59] || (_cache[59] = _createElementVNode("span", { class: "text-caption text-medium-emphasis" }, " 支持视频文件或文件夹（递归处理其中的视频）；路径必须位于插件“允许的根目录”内 ", -1))
+                      ]),
+                      (errors.probe)
+                        ? (_openBlock(), _createBlock(_component_VAlert, {
+                            key: 0,
+                            type: "warning",
+                            variant: "tonal",
+                            density: "compact",
+                            class: "mt-2"
+                          }, {
                             default: _withCtx(() => [
-                              (!copyVideo.value)
-                                ? (_openBlock(), _createBlock(_component_VCol, {
-                                    key: 0,
-                                    cols: "12",
-                                    sm: "6",
-                                    md: "3"
-                                  }, {
-                                    default: _withCtx(() => [
-                                      _createVNode(_component_VSelect, {
-                                        modelValue: options.acceleration,
-                                        "onUpdate:modelValue": _cache[25] || (_cache[25] = $event => ((options.acceleration) = $event)),
-                                        items: ACCELERATION_OPTIONS,
-                                        label: "加速策略",
-                                        density: "compact",
-                                        "hide-details": ""
-                                      }, null, 8, ["modelValue"])
-                                    ]),
-                                    _: 1
-                                  }))
-                                : _createCommentVNode("", true),
-                              (!copyVideo.value)
-                                ? (_openBlock(), _createBlock(_component_VCol, {
-                                    key: 1,
-                                    cols: "12",
-                                    sm: "6",
-                                    md: "3"
-                                  }, {
-                                    default: _withCtx(() => [
-                                      _createVNode(_component_VSelect, {
-                                        modelValue: options.hw_decode,
-                                        "onUpdate:modelValue": _cache[26] || (_cache[26] = $event => ((options.hw_decode) = $event)),
-                                        items: HW_DECODE_OPTIONS,
-                                        label: "硬件解码",
-                                        density: "compact",
-                                        "hide-details": ""
-                                      }, null, 8, ["modelValue"])
-                                    ]),
-                                    _: 1
-                                  }))
-                                : _createCommentVNode("", true),
-                              _createVNode(_component_VCol, {
+                              _createTextVNode(_toDisplayString(errors.probe), 1)
+                            ]),
+                            _: 1
+                          }))
+                        : _createCommentVNode("", true),
+                      (probed.value.length)
+                        ? (_openBlock(), _createElementBlock("div", _hoisted_22, [
+                            _createVNode(_component_VTable, {
+                              density: "compact",
+                              hover: "",
+                              class: "vt-probe-table"
+                            }, {
+                              default: _withCtx(() => [
+                                _cache[62] || (_cache[62] = _createElementVNode("thead", null, [
+                                  _createElementVNode("tr", null, [
+                                    _createElementVNode("th", { class: "text-start" }, "文件"),
+                                    _createElementVNode("th", { class: "text-start" }, "源信息"),
+                                    _createElementVNode("th", { class: "text-start" }, "预计方案"),
+                                    _createElementVNode("th", { class: "text-start" }, "输出"),
+                                    _createElementVNode("th", {
+                                      class: "text-start",
+                                      style: {"width":"64px"}
+                                    }, "操作")
+                                  ])
+                                ], -1)),
+                                _createElementVNode("tbody", null, [
+                                  (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(probed.value, (item) => {
+                                    return (_openBlock(), _createElementBlock("tr", {
+                                      key: item.path
+                                    }, [
+                                      _createElementVNode("td", _hoisted_23, [
+                                        _createElementVNode("div", _hoisted_24, _toDisplayString(_unref(baseName)(item.path)), 1),
+                                        _createElementVNode("div", _hoisted_25, _toDisplayString(item.path), 1)
+                                      ]),
+                                      _createElementVNode("td", null, [
+                                        (item.ok && item.media)
+                                          ? (_openBlock(), _createElementBlock(_Fragment, { key: 0 }, [
+                                              _createElementVNode("div", _hoisted_26, _toDisplayString(item.media.video?.resolution || '-') + " · " + _toDisplayString(item.media.video?.codec || '-') + " · " + _toDisplayString(item.media.video?.fps_text || '-') + " fps · " + _toDisplayString(item.media.video?.bit_depth || '-') + "-bit ", 1),
+                                              _createElementVNode("div", _hoisted_27, [
+                                                _createTextVNode(_toDisplayString(item.media.duration_text) + " · " + _toDisplayString(item.media.size_text) + " ", 1),
+                                                (item.media.hdr)
+                                                  ? (_openBlock(), _createBlock(_component_VChip, {
+                                                      key: 0,
+                                                      size: "x-small",
+                                                      color: "warning",
+                                                      variant: "tonal",
+                                                      class: "ms-1"
+                                                    }, {
+                                                      default: _withCtx(() => [...(_cache[60] || (_cache[60] = [
+                                                        _createTextVNode("HDR", -1)
+                                                      ]))]),
+                                                      _: 1
+                                                    }))
+                                                  : _createCommentVNode("", true),
+                                                (item.media.dolby_vision)
+                                                  ? (_openBlock(), _createBlock(_component_VChip, {
+                                                      key: 1,
+                                                      size: "x-small",
+                                                      color: "warning",
+                                                      variant: "tonal",
+                                                      class: "ms-1"
+                                                    }, {
+                                                      default: _withCtx(() => [...(_cache[61] || (_cache[61] = [
+                                                        _createTextVNode("DV", -1)
+                                                      ]))]),
+                                                      _: 1
+                                                    }))
+                                                  : _createCommentVNode("", true)
+                                              ]),
+                                              (item.media.warnings?.length)
+                                                ? (_openBlock(), _createElementBlock("div", _hoisted_28, _toDisplayString(item.media.warnings.join('；')), 1))
+                                                : _createCommentVNode("", true)
+                                            ], 64))
+                                          : (_openBlock(), _createElementBlock("span", _hoisted_29, _toDisplayString(item.message), 1))
+                                      ]),
+                                      _createElementVNode("td", null, [
+                                        (item.ok)
+                                          ? (_openBlock(), _createElementBlock(_Fragment, { key: 0 }, [
+                                              (item.plan_error)
+                                                ? (_openBlock(), _createElementBlock("div", _hoisted_30, _toDisplayString(item.plan_error), 1))
+                                                : (_openBlock(), _createElementBlock(_Fragment, { key: 1 }, [
+                                                    _createElementVNode("div", _hoisted_31, _toDisplayString(item.plan?.summary || '-'), 1),
+                                                    (item.plan?.fallback_reason)
+                                                      ? (_openBlock(), _createElementBlock("div", _hoisted_32, _toDisplayString(item.plan.fallback_reason), 1))
+                                                      : _createCommentVNode("", true)
+                                                  ], 64))
+                                            ], 64))
+                                          : (_openBlock(), _createElementBlock("span", _hoisted_33, "-"))
+                                      ]),
+                                      _createElementVNode("td", _hoisted_34, [
+                                        (item.dest)
+                                          ? (_openBlock(), _createElementBlock("div", _hoisted_35, _toDisplayString(item.dest), 1))
+                                          : _createCommentVNode("", true),
+                                        (item.dest_error)
+                                          ? (_openBlock(), _createElementBlock("div", _hoisted_36, _toDisplayString(item.dest_error), 1))
+                                          : _createCommentVNode("", true),
+                                        (!item.dest)
+                                          ? (_openBlock(), _createElementBlock("span", _hoisted_37, "-"))
+                                          : _createCommentVNode("", true)
+                                      ]),
+                                      _createElementVNode("td", null, [
+                                        _createVNode(_component_VBtn, {
+                                          icon: "mdi-close",
+                                          size: "x-small",
+                                          variant: "text",
+                                          title: "移除",
+                                          onClick: $event => (removeProbedPath(item))
+                                        }, null, 8, ["onClick"])
+                                      ])
+                                    ]))
+                                  }), 128))
+                                ])
+                              ]),
+                              _: 1
+                            })
+                          ]))
+                        : _createCommentVNode("", true),
+                      _createVNode(_component_VDivider, { class: "my-4" }),
+                      _cache[68] || (_cache[68] = _createElementVNode("div", { class: "vt-section-title" }, "输出参数", -1)),
+                      _createVNode(_component_VRow, { dense: "" }, {
+                        default: _withCtx(() => [
+                          _createVNode(_component_VCol, {
+                            cols: "12",
+                            sm: "6",
+                            md: "2"
+                          }, {
+                            default: _withCtx(() => [
+                              _createVNode(_component_VSelect, {
+                                modelValue: options.container,
+                                "onUpdate:modelValue": _cache[10] || (_cache[10] = $event => ((options.container) = $event)),
+                                items: CONTAINER_OPTIONS,
+                                label: "容器",
+                                density: "compact",
+                                "hide-details": ""
+                              }, null, 8, ["modelValue"])
+                            ]),
+                            _: 1
+                          }),
+                          _createVNode(_component_VCol, {
+                            cols: "12",
+                            sm: "6",
+                            md: "4"
+                          }, {
+                            default: _withCtx(() => [
+                              _createVNode(_component_VSelect, {
+                                modelValue: options.video_mode,
+                                "onUpdate:modelValue": _cache[11] || (_cache[11] = $event => ((options.video_mode) = $event)),
+                                items: VIDEO_MODE_OPTIONS,
+                                label: "视频处理",
+                                density: "compact",
+                                "hide-details": ""
+                              }, null, 8, ["modelValue"])
+                            ]),
+                            _: 1
+                          }),
+                          (!copyVideo.value)
+                            ? (_openBlock(), _createBlock(_component_VCol, {
+                                key: 0,
                                 cols: "12",
                                 sm: "6",
                                 md: "3"
                               }, {
                                 default: _withCtx(() => [
                                   _createVNode(_component_VSelect, {
-                                    modelValue: options.output_mode,
-                                    "onUpdate:modelValue": _cache[27] || (_cache[27] = $event => ((options.output_mode) = $event)),
-                                    items: OUTPUT_MODE_OPTIONS,
-                                    label: "输出位置",
+                                    modelValue: options.codec,
+                                    "onUpdate:modelValue": _cache[12] || (_cache[12] = $event => ((options.codec) = $event)),
+                                    items: codecItems.value,
+                                    label: "视频编码",
                                     density: "compact",
                                     "hide-details": ""
-                                  }, null, 8, ["modelValue"])
+                                  }, null, 8, ["modelValue", "items"])
                                 ]),
                                 _: 1
-                              }),
-                              _createVNode(_component_VCol, {
-                                cols: "12",
-                                sm: "6",
-                                md: "3"
-                              }, {
-                                default: _withCtx(() => [
-                                  _createVNode(_component_VTextField, {
-                                    modelValue: options.filename_suffix,
-                                    "onUpdate:modelValue": _cache[28] || (_cache[28] = $event => ((options.filename_suffix) = $event)),
-                                    label: "文件名后缀",
-                                    placeholder: ".transcoded",
-                                    density: "compact",
-                                    "hide-details": ""
-                                  }, null, 8, ["modelValue"])
-                                ]),
-                                _: 1
-                              })
-                            ]),
-                            _: 1
-                          }),
-                          _createVNode(_component_VRow, {
-                            dense: "",
-                            class: "mt-1"
-                          }, {
-                            default: _withCtx(() => [
-                              (options.output_mode === 'directory')
-                                ? (_openBlock(), _createBlock(_component_VCol, {
-                                    key: 0,
-                                    cols: "12",
-                                    md: "6"
-                                  }, {
-                                    default: _withCtx(() => [
-                                      _createVNode(_component_VTextField, {
-                                        modelValue: options.output_dir,
-                                        "onUpdate:modelValue": _cache[29] || (_cache[29] = $event => ((options.output_dir) = $event)),
-                                        label: "输出目录（绝对路径）",
-                                        placeholder: "/medias/Transcoded",
-                                        density: "compact",
-                                        "hide-details": ""
-                                      }, null, 8, ["modelValue"])
-                                    ]),
-                                    _: 1
-                                  }))
-                                : _createCommentVNode("", true),
-                              _createVNode(_component_VCol, {
-                                cols: "12",
-                                sm: "6",
-                                md: "3"
-                              }, {
-                                default: _withCtx(() => [
-                                  _createVNode(_component_VSwitch, {
-                                    modelValue: options.overwrite_existing,
-                                    "onUpdate:modelValue": _cache[30] || (_cache[30] = $event => ((options.overwrite_existing) = $event)),
-                                    label: "覆盖同名输出",
-                                    density: "compact",
-                                    "hide-details": "",
-                                    color: "warning"
-                                  }, null, 8, ["modelValue"])
-                                ]),
-                                _: 1
-                              }),
-                              _createVNode(_component_VCol, {
-                                cols: "12",
-                                sm: "6",
-                                md: "3"
-                              }, {
-                                default: _withCtx(() => [
-                                  _createVNode(_component_VSwitch, {
-                                    modelValue: options.remove_source,
-                                    "onUpdate:modelValue": _cache[31] || (_cache[31] = $event => ((options.remove_source) = $event)),
-                                    label: "成功后删除源文件",
-                                    density: "compact",
-                                    "hide-details": "",
-                                    color: "warning"
-                                  }, null, 8, ["modelValue"])
-                                ]),
-                                _: 1
-                              })
-                            ]),
-                            _: 1
-                          }),
-                          (options.remove_source)
-                            ? (_openBlock(), _createBlock(_component_VAlert, {
-                                key: 0,
-                                type: "warning",
-                                variant: "tonal",
-                                density: "compact",
-                                class: "mt-2",
-                                text: inplaceReplace.value
-                    ? '文件名后缀为空：输出会先写入临时文件，ffprobe 校验通过后原地替换源文件（文件名不变）；失败或取消会保留原片。'
-                    : '将在输出文件通过 ffprobe 校验后删除源文件；此操作不可恢复，请确认已备份原片。'
-                              }, null, 8, ["text"]))
+                              }))
                             : _createCommentVNode("", true),
-                          (!options.filename_suffix && !options.remove_source && options.output_mode === 'sibling')
-                            ? (_openBlock(), _createBlock(_component_VAlert, {
+                          (!copyVideo.value)
+                            ? (_openBlock(), _createBlock(_component_VCol, {
                                 key: 1,
-                                type: "warning",
-                                variant: "tonal",
-                                density: "compact",
-                                class: "mt-2",
-                                text: "同目录输出时文件名后缀不能为空。如需保持文件名不变，请开启“成功后删除源文件”以原地替换源文件。"
+                                cols: "12",
+                                sm: "6",
+                                md: "3"
+                              }, {
+                                default: _withCtx(() => [
+                                  _createVNode(_component_VSelect, {
+                                    modelValue: options.quality_mode,
+                                    "onUpdate:modelValue": _cache[13] || (_cache[13] = $event => ((options.quality_mode) = $event)),
+                                    items: QUALITY_MODE_OPTIONS,
+                                    label: "质量模式",
+                                    density: "compact",
+                                    "hide-details": ""
+                                  }, null, 8, ["modelValue"])
+                                ]),
+                                _: 1
                               }))
                             : _createCommentVNode("", true)
                         ]),
                         _: 1
-                      })
+                      }),
+                      (!copyVideo.value)
+                        ? (_openBlock(), _createElementBlock(_Fragment, { key: 2 }, [
+                            _createVNode(_component_VRow, {
+                              dense: "",
+                              class: "mt-1"
+                            }, {
+                              default: _withCtx(() => [
+                                _createVNode(_component_VCol, {
+                                  cols: "6",
+                                  sm: "3",
+                                  md: "2"
+                                }, {
+                                  default: _withCtx(() => [
+                                    _createVNode(_component_VTextField, {
+                                      modelValue: options.quality,
+                                      "onUpdate:modelValue": _cache[14] || (_cache[14] = $event => ((options.quality) = $event)),
+                                      modelModifiers: { number: true },
+                                      label: qualityLabel.value,
+                                      type: "number",
+                                      density: "compact",
+                                      "hide-details": "",
+                                      hint: qualityHint.value
+                                    }, null, 8, ["modelValue", "label", "hint"])
+                                  ]),
+                                  _: 1
+                                }),
+                                _createVNode(_component_VCol, {
+                                  cols: "12",
+                                  sm: "6",
+                                  md: "2"
+                                }, {
+                                  default: _withCtx(() => [
+                                    _createVNode(_component_VSelect, {
+                                      modelValue: options.preset,
+                                      "onUpdate:modelValue": _cache[15] || (_cache[15] = $event => ((options.preset) = $event)),
+                                      items: PRESET_OPTIONS,
+                                      label: "速度预设",
+                                      density: "compact",
+                                      "hide-details": ""
+                                    }, null, 8, ["modelValue"])
+                                  ]),
+                                  _: 1
+                                }),
+                                _createVNode(_component_VCol, {
+                                  cols: "12",
+                                  sm: "6",
+                                  md: "3"
+                                }, {
+                                  default: _withCtx(() => [
+                                    _createVNode(_component_VSelect, {
+                                      modelValue: options.resolution,
+                                      "onUpdate:modelValue": _cache[16] || (_cache[16] = $event => ((options.resolution) = $event)),
+                                      items: RESOLUTION_OPTIONS,
+                                      label: "分辨率",
+                                      density: "compact",
+                                      "hide-details": ""
+                                    }, null, 8, ["modelValue"])
+                                  ]),
+                                  _: 1
+                                }),
+                                (selectedResolutionNeedsWidth.value)
+                                  ? (_openBlock(), _createBlock(_component_VCol, {
+                                      key: 0,
+                                      cols: "12",
+                                      sm: "6",
+                                      md: "2"
+                                    }, {
+                                      default: _withCtx(() => [
+                                        _createVNode(_component_VTextField, {
+                                          modelValue: options.custom_width,
+                                          "onUpdate:modelValue": _cache[17] || (_cache[17] = $event => ((options.custom_width) = $event)),
+                                          modelModifiers: { number: true },
+                                          label: "自定义宽度（px）",
+                                          type: "number",
+                                          density: "compact",
+                                          "hide-details": "",
+                                          min: "320",
+                                          max: "7680"
+                                        }, null, 8, ["modelValue"])
+                                      ]),
+                                      _: 1
+                                    }))
+                                  : _createCommentVNode("", true),
+                                _createVNode(_component_VCol, {
+                                  cols: "12",
+                                  sm: "6",
+                                  md: "3"
+                                }, {
+                                  default: _withCtx(() => [
+                                    _createVNode(_component_VSelect, {
+                                      modelValue: options.fps,
+                                      "onUpdate:modelValue": _cache[18] || (_cache[18] = $event => ((options.fps) = $event)),
+                                      items: FPS_OPTIONS,
+                                      label: "目标帧率",
+                                      density: "compact",
+                                      "hide-details": ""
+                                    }, null, 8, ["modelValue"])
+                                  ]),
+                                  _: 1
+                                })
+                              ]),
+                              _: 1
+                            }),
+                            _createVNode(_component_VRow, {
+                              dense: "",
+                              class: "mt-1"
+                            }, {
+                              default: _withCtx(() => [
+                                (selectedFpsNeedsCustom.value)
+                                  ? (_openBlock(), _createBlock(_component_VCol, {
+                                      key: 0,
+                                      cols: "12",
+                                      sm: "6",
+                                      md: "2"
+                                    }, {
+                                      default: _withCtx(() => [
+                                        _createVNode(_component_VTextField, {
+                                          modelValue: options.fps_custom,
+                                          "onUpdate:modelValue": _cache[19] || (_cache[19] = $event => ((options.fps_custom) = $event)),
+                                          label: "自定义帧率",
+                                          placeholder: "23.976 或 24000/1001",
+                                          density: "compact",
+                                          "hide-details": ""
+                                        }, null, 8, ["modelValue"])
+                                      ]),
+                                      _: 1
+                                    }))
+                                  : _createCommentVNode("", true),
+                                _createVNode(_component_VCol, {
+                                  cols: "12",
+                                  sm: "6",
+                                  md: "3"
+                                }, {
+                                  default: _withCtx(() => [
+                                    _createVNode(_component_VSelect, {
+                                      modelValue: options.pixel_format,
+                                      "onUpdate:modelValue": _cache[20] || (_cache[20] = $event => ((options.pixel_format) = $event)),
+                                      items: PIXEL_FORMAT_OPTIONS,
+                                      label: "像素位深",
+                                      density: "compact",
+                                      "hide-details": ""
+                                    }, null, 8, ["modelValue"])
+                                  ]),
+                                  _: 1
+                                }),
+                                _createVNode(_component_VCol, {
+                                  cols: "12",
+                                  sm: "6",
+                                  md: "3"
+                                }, {
+                                  default: _withCtx(() => [
+                                    _createVNode(_component_VSelect, {
+                                      modelValue: options.hdr,
+                                      "onUpdate:modelValue": _cache[21] || (_cache[21] = $event => ((options.hdr) = $event)),
+                                      items: HDR_OPTIONS,
+                                      label: "HDR 处理",
+                                      density: "compact",
+                                      "hide-details": ""
+                                    }, null, 8, ["modelValue"])
+                                  ]),
+                                  _: 1
+                                })
+                              ]),
+                              _: 1
+                            })
+                          ], 64))
+                        : _createCommentVNode("", true),
+                      (copyVideo.value)
+                        ? (_openBlock(), _createBlock(_component_VAlert, {
+                            key: 3,
+                            type: "info",
+                            variant: "tonal",
+                            density: "compact",
+                            class: "mt-3"
+                          }, {
+                            default: _withCtx(() => [
+                              _createElementVNode("div", _hoisted_38, [
+                                _createVNode(_component_VIcon, {
+                                  icon: "mdi-content-copy",
+                                  size: "18",
+                                  class: "me-1"
+                                }),
+                                _cache[63] || (_cache[63] = _createTextVNode(" 已选择复制原视频流：视频不重新编码，分辨率/帧率/位深/HDR/编码器等设置不会生效；音频、字幕与容器仍按下方设置处理。 ", -1))
+                              ])
+                            ]),
+                            _: 1
+                          }))
+                        : _createCommentVNode("", true),
+                      _createVNode(_component_VRow, {
+                        dense: "",
+                        class: "mt-1"
+                      }, {
+                        default: _withCtx(() => [
+                          _createVNode(_component_VCol, {
+                            cols: "12",
+                            sm: "6",
+                            md: "2"
+                          }, {
+                            default: _withCtx(() => [
+                              _createVNode(_component_VSelect, {
+                                modelValue: options.audio_codec,
+                                "onUpdate:modelValue": _cache[22] || (_cache[22] = $event => ((options.audio_codec) = $event)),
+                                items: AUDIO_CODEC_OPTIONS,
+                                label: "音频编码",
+                                density: "compact",
+                                "hide-details": ""
+                              }, null, 8, ["modelValue"])
+                            ]),
+                            _: 1
+                          }),
+                          _createVNode(_component_VCol, {
+                            cols: "6",
+                            sm: "3",
+                            md: "2"
+                          }, {
+                            default: _withCtx(() => [
+                              _createVNode(_component_VTextField, {
+                                modelValue: options.audio_bitrate,
+                                "onUpdate:modelValue": _cache[23] || (_cache[23] = $event => ((options.audio_bitrate) = $event)),
+                                modelModifiers: { number: true },
+                                label: "音频码率（kbps）",
+                                type: "number",
+                                density: "compact",
+                                "hide-details": "",
+                                min: "32",
+                                max: "640"
+                              }, null, 8, ["modelValue"])
+                            ]),
+                            _: 1
+                          }),
+                          _createVNode(_component_VCol, {
+                            cols: "6",
+                            sm: "3",
+                            md: "2"
+                          }, {
+                            default: _withCtx(() => [
+                              _createVNode(_component_VSelect, {
+                                modelValue: options.audio_streams,
+                                "onUpdate:modelValue": _cache[24] || (_cache[24] = $event => ((options.audio_streams) = $event)),
+                                items: AUDIO_STREAM_OPTIONS,
+                                label: "音轨",
+                                density: "compact",
+                                "hide-details": ""
+                              }, null, 8, ["modelValue"])
+                            ]),
+                            _: 1
+                          }),
+                          _createVNode(_component_VCol, {
+                            cols: "12",
+                            sm: "6",
+                            md: "3"
+                          }, {
+                            default: _withCtx(() => [
+                              _createVNode(_component_VSelect, {
+                                modelValue: options.subtitle_mode,
+                                "onUpdate:modelValue": _cache[25] || (_cache[25] = $event => ((options.subtitle_mode) = $event)),
+                                items: SUBTITLE_OPTIONS,
+                                label: "字幕",
+                                density: "compact",
+                                "hide-details": ""
+                              }, null, 8, ["modelValue"])
+                            ]),
+                            _: 1
+                          })
+                        ]),
+                        _: 1
+                      }),
+                      _createVNode(_component_VExpansionPanels, {
+                        variant: "accordion",
+                        class: "mt-3"
+                      }, {
+                        default: _withCtx(() => [
+                          _createVNode(_component_VExpansionPanel, null, {
+                            default: _withCtx(() => [
+                              _createVNode(_component_VExpansionPanelTitle, null, {
+                                default: _withCtx(() => [
+                                  _createVNode(_component_VIcon, {
+                                    icon: "mdi-tune",
+                                    size: "18",
+                                    class: "me-2"
+                                  }),
+                                  _createTextVNode(" 高级选项：" + _toDisplayString(copyVideo.value ? '输出位置 / 安全开关' : '加速策略 / 输出位置 / 安全开关'), 1)
+                                ]),
+                                _: 1
+                              }),
+                              _createVNode(_component_VExpansionPanelText, null, {
+                                default: _withCtx(() => [
+                                  _createVNode(_component_VRow, { dense: "" }, {
+                                    default: _withCtx(() => [
+                                      (!copyVideo.value)
+                                        ? (_openBlock(), _createBlock(_component_VCol, {
+                                            key: 0,
+                                            cols: "12",
+                                            sm: "6",
+                                            md: "3"
+                                          }, {
+                                            default: _withCtx(() => [
+                                              _createVNode(_component_VSelect, {
+                                                modelValue: options.acceleration,
+                                                "onUpdate:modelValue": _cache[26] || (_cache[26] = $event => ((options.acceleration) = $event)),
+                                                items: ACCELERATION_OPTIONS,
+                                                label: "加速策略",
+                                                density: "compact",
+                                                "hide-details": ""
+                                              }, null, 8, ["modelValue"])
+                                            ]),
+                                            _: 1
+                                          }))
+                                        : _createCommentVNode("", true),
+                                      (!copyVideo.value)
+                                        ? (_openBlock(), _createBlock(_component_VCol, {
+                                            key: 1,
+                                            cols: "12",
+                                            sm: "6",
+                                            md: "3"
+                                          }, {
+                                            default: _withCtx(() => [
+                                              _createVNode(_component_VSelect, {
+                                                modelValue: options.hw_decode,
+                                                "onUpdate:modelValue": _cache[27] || (_cache[27] = $event => ((options.hw_decode) = $event)),
+                                                items: HW_DECODE_OPTIONS,
+                                                label: "硬件解码",
+                                                density: "compact",
+                                                "hide-details": ""
+                                              }, null, 8, ["modelValue"])
+                                            ]),
+                                            _: 1
+                                          }))
+                                        : _createCommentVNode("", true),
+                                      _createVNode(_component_VCol, {
+                                        cols: "12",
+                                        sm: "6",
+                                        md: "3"
+                                      }, {
+                                        default: _withCtx(() => [
+                                          _createVNode(_component_VSelect, {
+                                            modelValue: options.output_mode,
+                                            "onUpdate:modelValue": _cache[28] || (_cache[28] = $event => ((options.output_mode) = $event)),
+                                            items: OUTPUT_MODE_OPTIONS,
+                                            label: "输出位置",
+                                            density: "compact",
+                                            "hide-details": ""
+                                          }, null, 8, ["modelValue"])
+                                        ]),
+                                        _: 1
+                                      }),
+                                      _createVNode(_component_VCol, {
+                                        cols: "12",
+                                        sm: "6",
+                                        md: "3"
+                                      }, {
+                                        default: _withCtx(() => [
+                                          _createVNode(_component_VTextField, {
+                                            modelValue: options.filename_suffix,
+                                            "onUpdate:modelValue": _cache[29] || (_cache[29] = $event => ((options.filename_suffix) = $event)),
+                                            label: "文件名后缀",
+                                            placeholder: ".transcoded",
+                                            density: "compact",
+                                            "hide-details": ""
+                                          }, null, 8, ["modelValue"])
+                                        ]),
+                                        _: 1
+                                      })
+                                    ]),
+                                    _: 1
+                                  }),
+                                  _createVNode(_component_VRow, {
+                                    dense: "",
+                                    class: "mt-1"
+                                  }, {
+                                    default: _withCtx(() => [
+                                      (options.output_mode === 'directory')
+                                        ? (_openBlock(), _createBlock(_component_VCol, {
+                                            key: 0,
+                                            cols: "12",
+                                            md: "6"
+                                          }, {
+                                            default: _withCtx(() => [
+                                              _createVNode(_component_VTextField, {
+                                                modelValue: options.output_dir,
+                                                "onUpdate:modelValue": _cache[30] || (_cache[30] = $event => ((options.output_dir) = $event)),
+                                                label: "输出目录（绝对路径）",
+                                                placeholder: "/medias/Transcoded",
+                                                density: "compact",
+                                                "hide-details": ""
+                                              }, null, 8, ["modelValue"])
+                                            ]),
+                                            _: 1
+                                          }))
+                                        : _createCommentVNode("", true),
+                                      _createVNode(_component_VCol, {
+                                        cols: "12",
+                                        sm: "6",
+                                        md: "3"
+                                      }, {
+                                        default: _withCtx(() => [
+                                          _createVNode(_component_VSwitch, {
+                                            modelValue: options.overwrite_existing,
+                                            "onUpdate:modelValue": _cache[31] || (_cache[31] = $event => ((options.overwrite_existing) = $event)),
+                                            label: "覆盖同名输出",
+                                            density: "compact",
+                                            "hide-details": "",
+                                            color: "warning"
+                                          }, null, 8, ["modelValue"])
+                                        ]),
+                                        _: 1
+                                      }),
+                                      _createVNode(_component_VCol, {
+                                        cols: "12",
+                                        sm: "6",
+                                        md: "3"
+                                      }, {
+                                        default: _withCtx(() => [
+                                          _createVNode(_component_VSwitch, {
+                                            modelValue: options.remove_source,
+                                            "onUpdate:modelValue": _cache[32] || (_cache[32] = $event => ((options.remove_source) = $event)),
+                                            label: "成功后删除源文件",
+                                            density: "compact",
+                                            "hide-details": "",
+                                            color: "warning"
+                                          }, null, 8, ["modelValue"])
+                                        ]),
+                                        _: 1
+                                      })
+                                    ]),
+                                    _: 1
+                                  }),
+                                  (options.remove_source)
+                                    ? (_openBlock(), _createBlock(_component_VAlert, {
+                                        key: 0,
+                                        type: "warning",
+                                        variant: "tonal",
+                                        density: "compact",
+                                        class: "mt-2",
+                                        text: inplaceReplace.value
+                        ? '文件名后缀为空：输出会先写入临时文件，ffprobe 校验通过后原地替换源文件（文件名不变）；失败或取消会保留原片。'
+                        : '将在输出文件通过 ffprobe 校验后删除源文件；此操作不可恢复，请确认已备份原片。'
+                                      }, null, 8, ["text"]))
+                                    : _createCommentVNode("", true),
+                                  (!options.filename_suffix && !options.remove_source && options.output_mode === 'sibling')
+                                    ? (_openBlock(), _createBlock(_component_VAlert, {
+                                        key: 1,
+                                        type: "warning",
+                                        variant: "tonal",
+                                        density: "compact",
+                                        class: "mt-2",
+                                        text: "同目录输出时文件名后缀不能为空。如需保持文件名不变，请开启“成功后删除源文件”以原地替换源文件。"
+                                      }))
+                                    : _createCommentVNode("", true)
+                                ]),
+                                _: 1
+                              })
+                            ]),
+                            _: 1
+                          })
+                        ]),
+                        _: 1
+                      }),
+                      _createVNode(_component_VAlert, {
+                        type: "info",
+                        variant: "tonal",
+                        density: "compact",
+                        class: "mt-3"
+                      }, {
+                        default: _withCtx(() => [
+                          _createElementVNode("div", _hoisted_39, [
+                            _createVNode(_component_VIcon, {
+                              icon: "mdi-lightning-bolt-outline",
+                              size: "18",
+                              class: "me-1"
+                            }),
+                            _createTextVNode(" " + _toDisplayString(planHint.value), 1)
+                          ]),
+                          _cache[64] || (_cache[64] = _createElementVNode("div", { class: "text-caption mt-1" }, " 解析结果仅作预览；加入队列时插件会按当前参数重新校验并使用最新的硬件能力。 ", -1))
+                        ]),
+                        _: 1
+                      }),
+                      (!providerEnabled.value)
+                        ? (_openBlock(), _createBlock(_component_VAlert, {
+                            key: 4,
+                            type: "warning",
+                            variant: "tonal",
+                            density: "compact",
+                            class: "mt-3"
+                          }, {
+                            default: _withCtx(() => [
+                              _createElementVNode("div", _hoisted_40, [
+                                _cache[66] || (_cache[66] = _createElementVNode("span", null, "插件尚未启用，无法加入转码队列。请先到配置页打开“启用插件”并保存。", -1)),
+                                _createVNode(_component_VBtn, {
+                                  size: "small",
+                                  variant: "text",
+                                  "prepend-icon": "mdi-cog-outline",
+                                  onClick: _cache[33] || (_cache[33] = $event => (emit('switch')))
+                                }, {
+                                  default: _withCtx(() => [...(_cache[65] || (_cache[65] = [
+                                    _createTextVNode(" 去配置页 ", -1)
+                                  ]))]),
+                                  _: 1
+                                })
+                              ])
+                            ]),
+                            _: 1
+                          }))
+                        : _createCommentVNode("", true),
+                      _createElementVNode("div", _hoisted_41, [
+                        _createVNode(_component_VBtn, {
+                          variant: "text",
+                          "prepend-icon": "mdi-restore",
+                          onClick: resetOptions
+                        }, {
+                          default: _withCtx(() => [...(_cache[67] || (_cache[67] = [
+                            _createTextVNode("恢复默认参数", -1)
+                          ]))]),
+                          _: 1
+                        }),
+                        _createVNode(_component_VSpacer),
+                        _createVNode(_component_VBtn, {
+                          color: "primary",
+                          size: "large",
+                          "prepend-icon": "mdi-play",
+                          loading: submitting.value,
+                          disabled: !canSubmit.value,
+                          onClick: addJobs
+                        }, {
+                          default: _withCtx(() => [
+                            _createTextVNode(_toDisplayString(providerEnabled.value ? `加入转码队列（${sourceCount.value}）` : '插件未启用'), 1)
+                          ]),
+                          _: 1
+                        }, 8, ["loading", "disabled"])
+                      ]),
+                      (errors.create)
+                        ? (_openBlock(), _createBlock(_component_VAlert, {
+                            key: 5,
+                            type: "error",
+                            variant: "tonal",
+                            density: "compact",
+                            class: "mt-2"
+                          }, {
+                            default: _withCtx(() => [
+                              _createTextVNode(_toDisplayString(errors.create), 1)
+                            ]),
+                            _: 1
+                          }))
+                        : _createCommentVNode("", true)
                     ]),
                     _: 1
                   })
-                ]),
-                _: 1
-              }),
-              _createVNode(_component_VAlert, {
-                type: "info",
-                variant: "tonal",
-                density: "compact",
-                class: "mt-3"
-              }, {
-                default: _withCtx(() => [
-                  _createElementVNode("div", _hoisted_39, [
-                    _createVNode(_component_VIcon, {
-                      icon: "mdi-lightning-bolt-outline",
-                      size: "18",
-                      class: "me-1"
-                    }),
-                    _createTextVNode(" " + _toDisplayString(planHint.value), 1)
-                  ]),
-                  _cache[60] || (_cache[60] = _createElementVNode("div", { class: "text-caption mt-1" }, " 解析结果仅作预览；加入队列时插件会按当前参数重新校验并使用最新的硬件能力。 ", -1))
-                ]),
-                _: 1
-              }),
-              (!providerEnabled.value)
-                ? (_openBlock(), _createBlock(_component_VAlert, {
-                    key: 4,
-                    type: "warning",
-                    variant: "tonal",
-                    density: "compact",
-                    class: "mt-3"
-                  }, {
-                    default: _withCtx(() => [
-                      _createElementVNode("div", _hoisted_40, [
-                        _cache[62] || (_cache[62] = _createElementVNode("span", null, "插件尚未启用，无法加入转码队列。请先到配置页打开“启用插件”并保存。", -1)),
-                        _createVNode(_component_VBtn, {
-                          size: "small",
-                          variant: "text",
-                          "prepend-icon": "mdi-cog-outline",
-                          onClick: _cache[32] || (_cache[32] = $event => (emit('switch')))
-                        }, {
-                          default: _withCtx(() => [...(_cache[61] || (_cache[61] = [
-                            _createTextVNode(" 去配置页 ", -1)
-                          ]))]),
-                          _: 1
-                        })
-                      ])
-                    ]),
-                    _: 1
-                  }))
-                : _createCommentVNode("", true),
-              _createElementVNode("div", _hoisted_41, [
-                _createVNode(_component_VBtn, {
-                  variant: "text",
-                  "prepend-icon": "mdi-restore",
-                  onClick: resetOptions
-                }, {
-                  default: _withCtx(() => [...(_cache[63] || (_cache[63] = [
-                    _createTextVNode("恢复默认参数", -1)
-                  ]))]),
-                  _: 1
-                }),
-                _createVNode(_component_VSpacer),
-                _createVNode(_component_VBtn, {
-                  color: "primary",
-                  size: "large",
-                  "prepend-icon": "mdi-play",
-                  loading: submitting.value,
-                  disabled: !canSubmit.value,
-                  onClick: addJobs
-                }, {
-                  default: _withCtx(() => [
-                    _createTextVNode(_toDisplayString(providerEnabled.value ? `加入转码队列（${sourceCount.value}）` : '插件未启用'), 1)
-                  ]),
-                  _: 1
-                }, 8, ["loading", "disabled"])
-              ]),
-              (errors.create)
-                ? (_openBlock(), _createBlock(_component_VAlert, {
-                    key: 5,
-                    type: "error",
-                    variant: "tonal",
-                    density: "compact",
-                    class: "mt-2"
-                  }, {
-                    default: _withCtx(() => [
-                      _createTextVNode(_toDisplayString(errors.create), 1)
-                    ]),
-                    _: 1
-                  }))
-                : _createCommentVNode("", true)
-            ]),
-            _: 1
-          })
-        ]),
-        _: 1
-      }),
-      _createVNode(_component_VCard, {
-        variant: "outlined",
-        class: "mb-4"
-      }, {
-        default: _withCtx(() => [
-          _createVNode(_component_VCardItem, null, {
-            prepend: _withCtx(() => [
-              _createVNode(_component_VIcon, {
-                icon: "mdi-progress-clock",
-                color: "primary"
-              })
-            ]),
-            append: _withCtx(() => [
-              _createElementVNode("div", _hoisted_42, [
-                _createVNode(_component_VChip, {
-                  size: "small",
-                  color: "info",
-                  variant: "tonal"
-                }, {
-                  default: _withCtx(() => [
-                    _createTextVNode("等待 " + _toDisplayString(summary.queued), 1)
-                  ]),
-                  _: 1
-                }),
-                _createVNode(_component_VChip, {
-                  size: "small",
-                  color: "primary",
-                  variant: "tonal"
-                }, {
-                  default: _withCtx(() => [
-                    _createTextVNode("运行 " + _toDisplayString(summary.running), 1)
-                  ]),
-                  _: 1
-                }),
-                _createVNode(_component_VChip, {
-                  size: "small",
-                  color: "success",
-                  variant: "tonal"
-                }, {
-                  default: _withCtx(() => [
-                    _createTextVNode("完成 " + _toDisplayString(summary.completed), 1)
-                  ]),
-                  _: 1
-                }),
-                _createVNode(_component_VChip, {
-                  size: "small",
-                  color: "error",
-                  variant: "tonal"
-                }, {
-                  default: _withCtx(() => [
-                    _createTextVNode("失败 " + _toDisplayString(summary.failed), 1)
-                  ]),
-                  _: 1
-                }),
-                _createVNode(_component_VBtn, {
-                  variant: "text",
-                  size: "small",
-                  "prepend-icon": "mdi-broom",
-                  onClick: clearFinished
-                }, {
-                  default: _withCtx(() => [...(_cache[66] || (_cache[66] = [
-                    _createTextVNode("清理历史", -1)
-                  ]))]),
-                  _: 1
-                })
-              ])
-            ]),
-            default: _withCtx(() => [
-              _createVNode(_component_VCardTitle, { class: "text-subtitle-1" }, {
-                default: _withCtx(() => [...(_cache[65] || (_cache[65] = [
-                  _createTextVNode("任务队列", -1)
-                ]))]),
-                _: 1
-              }),
-              _createVNode(_component_VCardSubtitle, null, {
-                default: _withCtx(() => [
-                  _createTextVNode(" 运行中 " + _toDisplayString(queue.active) + " / " + _toDisplayString(queue.concurrency) + "；共 " + _toDisplayString(summary.total) + " 条记录 ", 1)
                 ]),
                 _: 1
               })
             ]),
             _: 1
           }),
-          _createVNode(_component_VDivider),
-          _createVNode(_component_VCardText, { class: "pa-0" }, {
+          _createVNode(_component_VWindowItem, { value: "jobs" }, {
             default: _withCtx(() => [
-              (errors.jobs)
-                ? (_openBlock(), _createBlock(_component_VAlert, {
-                    key: 0,
-                    type: "warning",
-                    variant: "tonal",
-                    density: "compact",
-                    class: "ma-3"
-                  }, {
+              _createVNode(_component_VCard, { variant: "outlined" }, {
+                default: _withCtx(() => [
+                  _createVNode(_component_VCardItem, null, {
+                    prepend: _withCtx(() => [
+                      _createVNode(_component_VIcon, {
+                        icon: "mdi-progress-clock",
+                        color: "primary"
+                      })
+                    ]),
+                    append: _withCtx(() => [
+                      _createElementVNode("div", _hoisted_42, [
+                        _createVNode(_component_VChip, {
+                          size: "small",
+                          color: "info",
+                          variant: "tonal"
+                        }, {
+                          default: _withCtx(() => [
+                            _createTextVNode("等待 " + _toDisplayString(summary.queued), 1)
+                          ]),
+                          _: 1
+                        }),
+                        _createVNode(_component_VChip, {
+                          size: "small",
+                          color: "primary",
+                          variant: "tonal"
+                        }, {
+                          default: _withCtx(() => [
+                            _createTextVNode("运行 " + _toDisplayString(summary.running), 1)
+                          ]),
+                          _: 1
+                        }),
+                        _createVNode(_component_VChip, {
+                          size: "small",
+                          color: "success",
+                          variant: "tonal"
+                        }, {
+                          default: _withCtx(() => [
+                            _createTextVNode("完成 " + _toDisplayString(summary.completed), 1)
+                          ]),
+                          _: 1
+                        }),
+                        _createVNode(_component_VChip, {
+                          size: "small",
+                          color: "error",
+                          variant: "tonal"
+                        }, {
+                          default: _withCtx(() => [
+                            _createTextVNode("失败 " + _toDisplayString(summary.failed), 1)
+                          ]),
+                          _: 1
+                        }),
+                        _createVNode(_component_VBtn, {
+                          variant: "text",
+                          size: "small",
+                          "prepend-icon": "mdi-broom",
+                          onClick: clearFinished
+                        }, {
+                          default: _withCtx(() => [...(_cache[70] || (_cache[70] = [
+                            _createTextVNode("清理历史", -1)
+                          ]))]),
+                          _: 1
+                        })
+                      ])
+                    ]),
                     default: _withCtx(() => [
-                      _createTextVNode(_toDisplayString(errors.jobs), 1)
+                      _createVNode(_component_VCardTitle, { class: "text-subtitle-1" }, {
+                        default: _withCtx(() => [...(_cache[69] || (_cache[69] = [
+                          _createTextVNode("任务队列", -1)
+                        ]))]),
+                        _: 1
+                      }),
+                      _createVNode(_component_VCardSubtitle, null, {
+                        default: _withCtx(() => [
+                          _createTextVNode(" 运行中 " + _toDisplayString(queue.active) + " / " + _toDisplayString(queue.concurrency) + "；共 " + _toDisplayString(summary.total) + " 条记录 ", 1)
+                        ]),
+                        _: 1
+                      })
                     ]),
                     _: 1
-                  }))
-                : _createCommentVNode("", true),
-              (!jobs.value.length)
-                ? (_openBlock(), _createElementBlock("div", _hoisted_43, [
-                    _createVNode(_component_VIcon, {
-                      icon: "mdi-playlist-plus",
-                      size: "36",
-                      class: "text-medium-emphasis"
-                    }),
-                    _cache[67] || (_cache[67] = _createElementVNode("div", { class: "text-body-2 text-medium-emphasis mt-2" }, "暂无转码任务。选择文件并加入队列后，进度会显示在这里。", -1))
-                  ]))
-                : (_openBlock(), _createElementBlock("div", _hoisted_44, [
-                    _createVNode(_component_VTable, {
-                      density: "compact",
-                      hover: "",
-                      class: "vt-jobs-table"
-                    }, {
-                      default: _withCtx(() => [
-                        _cache[71] || (_cache[71] = _createElementVNode("thead", null, [
-                          _createElementVNode("tr", null, [
-                            _createElementVNode("th", { class: "text-start" }, "文件"),
-                            _createElementVNode("th", {
-                              class: "text-start",
-                              style: {"width":"200px"}
-                            }, "状态 / 进度"),
-                            _createElementVNode("th", {
-                              class: "text-start",
-                              style: {"width":"180px"}
-                            }, "编码方案"),
-                            _createElementVNode("th", {
-                              class: "text-start",
-                              style: {"width":"150px"}
-                            }, "大小"),
-                            _createElementVNode("th", {
-                              class: "text-start",
-                              style: {"width":"150px"}
-                            }, "时间"),
-                            _createElementVNode("th", {
-                              class: "text-start",
-                              style: {"width":"150px"}
-                            }, "操作")
-                          ])
-                        ], -1)),
-                        _createElementVNode("tbody", null, [
-                          (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(jobs.value, (job) => {
-                            return (_openBlock(), _createElementBlock("tr", {
-                              key: job.id
-                            }, [
-                              _createElementVNode("td", _hoisted_45, [
-                                _createElementVNode("div", _hoisted_46, _toDisplayString(_unref(baseName)(job.source)), 1),
-                                _createElementVNode("div", _hoisted_47, _toDisplayString(job.source), 1),
-                                (job.dest)
-                                  ? (_openBlock(), _createElementBlock("div", _hoisted_48, "→ " + _toDisplayString(job.dest), 1))
-                                  : _createCommentVNode("", true),
-                                (job.error)
-                                  ? (_openBlock(), _createElementBlock("div", _hoisted_49, _toDisplayString(job.error), 1))
-                                  : _createCommentVNode("", true),
-                                (jobWarnings(job).length)
-                                  ? (_openBlock(), _createBlock(_component_VTooltip, {
-                                      key: 2,
-                                      location: "bottom"
-                                    }, {
-                                      activator: _withCtx(({ props: tooltipProps }) => [
-                                        _createVNode(_component_VChip, _mergeProps({ ref_for: true }, tooltipProps, {
-                                          size: "x-small",
+                  }),
+                  _createVNode(_component_VDivider),
+                  _createVNode(_component_VCardText, { class: "pa-0" }, {
+                    default: _withCtx(() => [
+                      (errors.jobs)
+                        ? (_openBlock(), _createBlock(_component_VAlert, {
+                            key: 0,
+                            type: "warning",
+                            variant: "tonal",
+                            density: "compact",
+                            class: "ma-3"
+                          }, {
+                            default: _withCtx(() => [
+                              _createTextVNode(_toDisplayString(errors.jobs), 1)
+                            ]),
+                            _: 1
+                          }))
+                        : _createCommentVNode("", true),
+                      (!jobs.value.length)
+                        ? (_openBlock(), _createElementBlock("div", _hoisted_43, [
+                            _createVNode(_component_VIcon, {
+                              icon: "mdi-playlist-plus",
+                              size: "36",
+                              class: "text-medium-emphasis"
+                            }),
+                            _cache[71] || (_cache[71] = _createElementVNode("div", { class: "text-body-2 text-medium-emphasis mt-2" }, "暂无转码任务。选择文件并加入队列后，进度会显示在这里。", -1))
+                          ]))
+                        : (_openBlock(), _createElementBlock("div", _hoisted_44, [
+                            _createVNode(_component_VTable, {
+                              density: "compact",
+                              hover: "",
+                              class: "vt-jobs-table"
+                            }, {
+                              default: _withCtx(() => [
+                                _cache[75] || (_cache[75] = _createElementVNode("thead", null, [
+                                  _createElementVNode("tr", null, [
+                                    _createElementVNode("th", { class: "text-start" }, "文件"),
+                                    _createElementVNode("th", {
+                                      class: "text-start",
+                                      style: {"width":"200px"}
+                                    }, "状态 / 进度"),
+                                    _createElementVNode("th", {
+                                      class: "text-start",
+                                      style: {"width":"180px"}
+                                    }, "编码方案"),
+                                    _createElementVNode("th", {
+                                      class: "text-start",
+                                      style: {"width":"150px"}
+                                    }, "大小"),
+                                    _createElementVNode("th", {
+                                      class: "text-start",
+                                      style: {"width":"150px"}
+                                    }, "时间"),
+                                    _createElementVNode("th", {
+                                      class: "text-start",
+                                      style: {"width":"150px"}
+                                    }, "操作")
+                                  ])
+                                ], -1)),
+                                _createElementVNode("tbody", null, [
+                                  (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(pagedJobs.value, (job) => {
+                                    return (_openBlock(), _createElementBlock("tr", {
+                                      key: job.id
+                                    }, [
+                                      _createElementVNode("td", _hoisted_45, [
+                                        _createElementVNode("div", _hoisted_46, _toDisplayString(_unref(baseName)(job.source)), 1),
+                                        _createElementVNode("div", _hoisted_47, _toDisplayString(job.source), 1),
+                                        (job.dest)
+                                          ? (_openBlock(), _createElementBlock("div", _hoisted_48, "→ " + _toDisplayString(job.dest), 1))
+                                          : _createCommentVNode("", true),
+                                        (job.error)
+                                          ? (_openBlock(), _createElementBlock("div", _hoisted_49, _toDisplayString(job.error), 1))
+                                          : _createCommentVNode("", true),
+                                        (jobWarnings(job).length)
+                                          ? (_openBlock(), _createBlock(_component_VTooltip, {
+                                              key: 2,
+                                              location: "bottom"
+                                            }, {
+                                              activator: _withCtx(({ props: tooltipProps }) => [
+                                                _createVNode(_component_VChip, _mergeProps({ ref_for: true }, tooltipProps, {
+                                                  size: "x-small",
+                                                  variant: "tonal",
+                                                  color: "warning",
+                                                  class: "mt-1",
+                                                  "prepend-icon": "mdi-alert-outline"
+                                                }), {
+                                                  default: _withCtx(() => [
+                                                    _createTextVNode(_toDisplayString(jobWarnings(job).length) + " 条警告 ", 1)
+                                                  ]),
+                                                  _: 2
+                                                }, 1040)
+                                              ]),
+                                              default: _withCtx(() => [
+                                                _createElementVNode("div", _hoisted_50, [
+                                                  (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(jobWarnings(job), (warning, index) => {
+                                                    return (_openBlock(), _createElementBlock("div", { key: index }, "• " + _toDisplayString(warning), 1))
+                                                  }), 128))
+                                                ])
+                                              ]),
+                                              _: 2
+                                            }, 1024))
+                                          : _createCommentVNode("", true)
+                                      ]),
+                                      _createElementVNode("td", null, [
+                                        _createVNode(_component_VChip, {
+                                          size: "small",
                                           variant: "tonal",
-                                          color: "warning",
-                                          class: "mt-1",
-                                          "prepend-icon": "mdi-alert-outline"
-                                        }), {
+                                          color: jobStatusColor(job)
+                                        }, {
                                           default: _withCtx(() => [
-                                            _createTextVNode(_toDisplayString(jobWarnings(job).length) + " 条警告 ", 1)
+                                            _createTextVNode(_toDisplayString(job.status_text || job.status), 1)
                                           ]),
                                           _: 2
-                                        }, 1040)
-                                      ]),
-                                      default: _withCtx(() => [
-                                        _createElementVNode("div", _hoisted_50, [
-                                          (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(jobWarnings(job), (warning, index) => {
-                                            return (_openBlock(), _createElementBlock("div", { key: index }, "• " + _toDisplayString(warning), 1))
-                                          }), 128))
+                                        }, 1032, ["color"]),
+                                        _createVNode(_component_VProgressLinear, {
+                                          "model-value": job.progress || 0,
+                                          color: jobStatusColor(job),
+                                          height: "6",
+                                          rounded: "",
+                                          class: "mt-2"
+                                        }, null, 8, ["model-value", "color"]),
+                                        _createElementVNode("div", _hoisted_51, [
+                                          _createTextVNode(_toDisplayString(_unref(formatPercent)(job.progress)) + " ", 1),
+                                          (job.status === 'running')
+                                            ? (_openBlock(), _createElementBlock("span", _hoisted_52, [
+                                                (job.speed)
+                                                  ? (_openBlock(), _createElementBlock("span", _hoisted_53, " · " + _toDisplayString(job.speed.toFixed(2)) + "x", 1))
+                                                  : _createCommentVNode("", true),
+                                                (job.fps)
+                                                  ? (_openBlock(), _createElementBlock("span", _hoisted_54, " · " + _toDisplayString(job.fps.toFixed(1)) + " fps", 1))
+                                                  : _createCommentVNode("", true),
+                                                (job.eta_seconds)
+                                                  ? (_openBlock(), _createElementBlock("span", _hoisted_55, " · 剩余 " + _toDisplayString(_unref(formatEta)(job.eta_seconds)), 1))
+                                                  : _createCommentVNode("", true)
+                                              ]))
+                                            : _createCommentVNode("", true)
                                         ])
                                       ]),
-                                      _: 2
-                                    }, 1024))
-                                  : _createCommentVNode("", true)
-                              ]),
-                              _createElementVNode("td", null, [
-                                _createVNode(_component_VChip, {
-                                  size: "small",
-                                  variant: "tonal",
-                                  color: jobStatusColor(job)
-                                }, {
-                                  default: _withCtx(() => [
-                                    _createTextVNode(_toDisplayString(job.status_text || job.status), 1)
-                                  ]),
-                                  _: 2
-                                }, 1032, ["color"]),
-                                _createVNode(_component_VProgressLinear, {
-                                  "model-value": job.progress || 0,
-                                  color: jobStatusColor(job),
-                                  height: "6",
-                                  rounded: "",
-                                  class: "mt-2"
-                                }, null, 8, ["model-value", "color"]),
-                                _createElementVNode("div", _hoisted_51, [
-                                  _createTextVNode(_toDisplayString(_unref(formatPercent)(job.progress)) + " ", 1),
-                                  (job.status === 'running')
-                                    ? (_openBlock(), _createElementBlock("span", _hoisted_52, [
-                                        (job.speed)
-                                          ? (_openBlock(), _createElementBlock("span", _hoisted_53, " · " + _toDisplayString(job.speed.toFixed(2)) + "x", 1))
-                                          : _createCommentVNode("", true),
-                                        (job.fps)
-                                          ? (_openBlock(), _createElementBlock("span", _hoisted_54, " · " + _toDisplayString(job.fps.toFixed(1)) + " fps", 1))
-                                          : _createCommentVNode("", true),
-                                        (job.eta_seconds)
-                                          ? (_openBlock(), _createElementBlock("span", _hoisted_55, " · 剩余 " + _toDisplayString(_unref(formatEta)(job.eta_seconds)), 1))
+                                      _createElementVNode("td", null, [
+                                        _createElementVNode("div", _hoisted_56, _toDisplayString(job.encoder_label || job.encoder || '-'), 1),
+                                        _createElementVNode("div", _hoisted_57, _toDisplayString(job.hw_decode_label || '-') + " · " + _toDisplayString(job.bit_depth || '-') + "-bit ", 1),
+                                        (job.attempt > 1)
+                                          ? (_openBlock(), _createElementBlock("div", _hoisted_58, " 第 " + _toDisplayString(job.attempt) + " 次尝试 ", 1))
                                           : _createCommentVNode("", true)
-                                      ]))
-                                    : _createCommentVNode("", true)
+                                      ]),
+                                      _createElementVNode("td", _hoisted_59, [
+                                        _createElementVNode("div", null, _toDisplayString(job.source_size_text || _unref(formatSize)(job.source_size)), 1),
+                                        (job.output_size)
+                                          ? (_openBlock(), _createElementBlock("div", _hoisted_60, " → " + _toDisplayString(job.output_size_text || _unref(formatSize)(job.output_size)), 1))
+                                          : _createCommentVNode("", true)
+                                      ]),
+                                      _createElementVNode("td", _hoisted_61, [
+                                        _createElementVNode("div", null, _toDisplayString(_unref(formatTime)(job.created_at)), 1),
+                                        (job.elapsed)
+                                          ? (_openBlock(), _createElementBlock("div", _hoisted_62, "耗时 " + _toDisplayString(_unref(formatDuration)(job.elapsed)), 1))
+                                          : _createCommentVNode("", true)
+                                      ]),
+                                      _createElementVNode("td", null, [
+                                        _createElementVNode("div", _hoisted_63, [
+                                          (['queued', 'running'].includes(job.status))
+                                            ? (_openBlock(), _createBlock(_component_VBtn, {
+                                                key: 0,
+                                                size: "x-small",
+                                                variant: "tonal",
+                                                color: "warning",
+                                                loading: actionJobId.value === job.id,
+                                                onClick: $event => (jobAction('cancel', job))
+                                              }, {
+                                                default: _withCtx(() => [...(_cache[72] || (_cache[72] = [
+                                                  _createTextVNode(" 取消 ", -1)
+                                                ]))]),
+                                                _: 1
+                                              }, 8, ["loading", "onClick"]))
+                                            : _createCommentVNode("", true),
+                                          (['failed', 'cancelled', 'completed'].includes(job.status))
+                                            ? (_openBlock(), _createBlock(_component_VBtn, {
+                                                key: 1,
+                                                size: "x-small",
+                                                variant: "tonal",
+                                                color: "primary",
+                                                loading: actionJobId.value === job.id,
+                                                onClick: $event => (jobAction('retry', job))
+                                              }, {
+                                                default: _withCtx(() => [...(_cache[73] || (_cache[73] = [
+                                                  _createTextVNode(" 重试 ", -1)
+                                                ]))]),
+                                                _: 1
+                                              }, 8, ["loading", "onClick"]))
+                                            : _createCommentVNode("", true),
+                                          (job.status !== 'running')
+                                            ? (_openBlock(), _createBlock(_component_VBtn, {
+                                                key: 2,
+                                                size: "x-small",
+                                                variant: "text",
+                                                color: "error",
+                                                loading: actionJobId.value === job.id,
+                                                onClick: $event => (jobAction('remove', job))
+                                              }, {
+                                                default: _withCtx(() => [...(_cache[74] || (_cache[74] = [
+                                                  _createTextVNode(" 移除 ", -1)
+                                                ]))]),
+                                                _: 1
+                                              }, 8, ["loading", "onClick"]))
+                                            : _createCommentVNode("", true)
+                                        ])
+                                      ])
+                                    ]))
+                                  }), 128))
                                 ])
                               ]),
-                              _createElementVNode("td", null, [
-                                _createElementVNode("div", _hoisted_56, _toDisplayString(job.encoder_label || job.encoder || '-'), 1),
-                                _createElementVNode("div", _hoisted_57, _toDisplayString(job.hw_decode_label || '-') + " · " + _toDisplayString(job.bit_depth || '-') + "-bit ", 1),
-                                (job.attempt > 1)
-                                  ? (_openBlock(), _createElementBlock("div", _hoisted_58, " 第 " + _toDisplayString(job.attempt) + " 次尝试 ", 1))
-                                  : _createCommentVNode("", true)
-                              ]),
-                              _createElementVNode("td", _hoisted_59, [
-                                _createElementVNode("div", null, _toDisplayString(job.source_size_text || _unref(formatSize)(job.source_size)), 1),
-                                (job.output_size)
-                                  ? (_openBlock(), _createElementBlock("div", _hoisted_60, " → " + _toDisplayString(job.output_size_text || _unref(formatSize)(job.output_size)), 1))
-                                  : _createCommentVNode("", true)
-                              ]),
-                              _createElementVNode("td", _hoisted_61, [
-                                _createElementVNode("div", null, _toDisplayString(_unref(formatTime)(job.created_at)), 1),
-                                (job.elapsed)
-                                  ? (_openBlock(), _createElementBlock("div", _hoisted_62, "耗时 " + _toDisplayString(_unref(formatDuration)(job.elapsed)), 1))
-                                  : _createCommentVNode("", true)
-                              ]),
-                              _createElementVNode("td", null, [
-                                _createElementVNode("div", _hoisted_63, [
-                                  (['queued', 'running'].includes(job.status))
-                                    ? (_openBlock(), _createBlock(_component_VBtn, {
-                                        key: 0,
-                                        size: "x-small",
-                                        variant: "tonal",
-                                        color: "warning",
-                                        loading: actionJobId.value === job.id,
-                                        onClick: $event => (jobAction('cancel', job))
-                                      }, {
-                                        default: _withCtx(() => [...(_cache[68] || (_cache[68] = [
-                                          _createTextVNode(" 取消 ", -1)
-                                        ]))]),
-                                        _: 1
-                                      }, 8, ["loading", "onClick"]))
-                                    : _createCommentVNode("", true),
-                                  (['failed', 'cancelled', 'completed'].includes(job.status))
-                                    ? (_openBlock(), _createBlock(_component_VBtn, {
-                                        key: 1,
-                                        size: "x-small",
-                                        variant: "tonal",
-                                        color: "primary",
-                                        loading: actionJobId.value === job.id,
-                                        onClick: $event => (jobAction('retry', job))
-                                      }, {
-                                        default: _withCtx(() => [...(_cache[69] || (_cache[69] = [
-                                          _createTextVNode(" 重试 ", -1)
-                                        ]))]),
-                                        _: 1
-                                      }, 8, ["loading", "onClick"]))
-                                    : _createCommentVNode("", true),
-                                  (job.status !== 'running')
-                                    ? (_openBlock(), _createBlock(_component_VBtn, {
-                                        key: 2,
-                                        size: "x-small",
-                                        variant: "text",
-                                        color: "error",
-                                        loading: actionJobId.value === job.id,
-                                        onClick: $event => (jobAction('remove', job))
-                                      }, {
-                                        default: _withCtx(() => [...(_cache[70] || (_cache[70] = [
-                                          _createTextVNode(" 移除 ", -1)
-                                        ]))]),
-                                        _: 1
-                                      }, 8, ["loading", "onClick"]))
-                                    : _createCommentVNode("", true)
-                                ])
-                              ])
-                            ]))
-                          }), 128))
-                        ])
-                      ]),
-                      _: 1
-                    })
-                  ]))
+                              _: 1
+                            })
+                          ])),
+                      (jobs.value.length)
+                        ? (_openBlock(), _createElementBlock("div", _hoisted_64, [
+                            _createElementVNode("span", _hoisted_65, " 第 " + _toDisplayString(jobsPageStart.value) + "-" + _toDisplayString(jobsPageEnd.value) + " 条 / 共 " + _toDisplayString(jobs.value.length) + " 条 ", 1),
+                            _createVNode(_component_VSpacer),
+                            _createVNode(_component_VSelect, {
+                              modelValue: jobsPerPage.value,
+                              "onUpdate:modelValue": _cache[34] || (_cache[34] = $event => ((jobsPerPage).value = $event)),
+                              items: PAGE_SIZE_OPTIONS,
+                              label: "每页条数",
+                              density: "compact",
+                              "hide-details": "",
+                              class: "vt-page-size"
+                            }, null, 8, ["modelValue"]),
+                            _createVNode(_component_VPagination, {
+                              modelValue: jobsPage.value,
+                              "onUpdate:modelValue": _cache[35] || (_cache[35] = $event => ((jobsPage).value = $event)),
+                              length: jobsPageCount.value,
+                              "total-visible": 7,
+                              density: "compact",
+                              class: "vt-queue-pagination"
+                            }, null, 8, ["modelValue", "length"])
+                          ]))
+                        : _createCommentVNode("", true)
+                    ]),
+                    _: 1
+                  })
+                ]),
+                _: 1
+              })
             ]),
             _: 1
           })
         ]),
         _: 1
-      }),
-      _cache[72] || (_cache[72] = _createElementVNode("div", { class: "text-caption text-medium-emphasis vt-footer" }, " 提示：NVENC 只负责“编码”，源编码不支持 NVDEC 时插件会自动用 CPU 解码；显卡不支持的编码会自动回退 CPU。 ", -1))
+      }, 8, ["modelValue"]),
+      _cache[76] || (_cache[76] = _createElementVNode("div", { class: "text-caption text-medium-emphasis vt-footer" }, " 提示：NVENC 只负责“编码”，源编码不支持 NVDEC 时插件会自动用 CPU 解码；显卡不支持的编码会自动回退 CPU。 ", -1))
     ]),
     _createVNode(FilePickerDialog, {
       modelValue: pickerOpen.value,
-      "onUpdate:modelValue": _cache[33] || (_cache[33] = $event => ((pickerOpen).value = $event)),
+      "onUpdate:modelValue": _cache[37] || (_cache[37] = $event => ((pickerOpen).value = $event)),
       api: __props.api,
       "initial-path": pickerInitialPath.value,
       onConfirm: appendPickedPaths
     }, null, 8, ["modelValue", "api", "initial-path"]),
     _createVNode(ScanDialog, {
       modelValue: scanOpen.value,
-      "onUpdate:modelValue": _cache[34] || (_cache[34] = $event => ((scanOpen).value = $event)),
+      "onUpdate:modelValue": _cache[38] || (_cache[38] = $event => ((scanOpen).value = $event)),
       api: __props.api,
       "plugin-id": __props.pluginId,
       onAdd: appendScannedPaths
@@ -4458,6 +4599,6 @@ return (_ctx, _cache) => {
 }
 
 };
-const Page = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-91a69e67"]]);
+const Page = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-92528a88"]]);
 
 export { Page as default };

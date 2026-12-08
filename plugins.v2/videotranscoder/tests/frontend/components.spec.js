@@ -50,6 +50,30 @@ function findButton(label) {
     .find(node => (node.textContent || '').includes(label))
 }
 
+// 切换管理页标签页：VWindowItem 未激活时默认不渲染，断言前必须先切到对应标签
+async function switchTab(view, label) {
+  const tab = Array.from(view.element.querySelectorAll('.v-tab'))
+    .find(node => (node.textContent || '').includes(label))
+  expect(tab).toBeTruthy()
+  tab.click()
+  await flushPromises()
+  await flushPromises()
+}
+
+// 点击 VPagination 中指定的页码按钮
+async function clickPage(view, page) {
+  const button = Array.from(view.element.querySelectorAll('.v-pagination button'))
+    .find(node => (node.textContent || '').trim() === String(page))
+  expect(button).toBeTruthy()
+  button.click()
+  await flushPromises()
+}
+
+// 当前任务队列表格实际渲染的行数
+function jobRowCount(view) {
+  return view.findAll('.vt-jobs-table tbody tr').length
+}
+
 const DEFAULTS = {
   container: 'mkv',
   codec: 'hevc',
@@ -149,6 +173,64 @@ function createPageApi() {
           active: 1,
           concurrency: 1,
           running: true,
+          enabled: true,
+        }
+      }
+      throw new Error(`unexpected GET ${url}`)
+    }),
+    post: vi.fn(async url => {
+      throw new Error(`unexpected POST ${url}`)
+    }),
+  }
+}
+
+// 分页测试用 API：可动态调整任务总数，用于验证刷新后页码收敛
+function createPagedPageApi(initialCount = 25) {
+  const state = { jobCount: initialCount }
+  const buildJob = index => ({
+    id: `job-${index + 1}`,
+    source: `/medias/Movies/分页示例 ${String(index + 1).padStart(2, '0')}.mkv`,
+    dest: '',
+    status: 'completed',
+    status_text: '已完成',
+    progress: 100,
+    encoder: 'hevc_nvenc',
+    encoder_label: 'H.265 NVENC（GPU）',
+    encoder_kind: 'nvenc',
+    hw_decode: true,
+    hw_decode_label: 'NVDEC（GPU 解码）',
+    bit_depth: 8,
+    attempt: 1,
+    source_size: 1073741824,
+    source_size_text: '1.0 GB',
+    output_size: 0,
+    created_at: 1763510000 + index,
+    elapsed: 60,
+    warnings: [],
+    error: '',
+    attempt_history: [],
+    source_removed: false,
+  })
+  return {
+    state,
+    get: vi.fn(async url => {
+      if (url === 'plugin/VideoTranscoder/capabilities') return CAPABILITIES
+      if (url === 'plugin/VideoTranscoder/jobs') {
+        const jobs = Array.from({ length: state.jobCount }, (_, index) => buildJob(index))
+        return {
+          success: true,
+          jobs,
+          summary: {
+            total: jobs.length,
+            queued: 0,
+            running: 0,
+            completed: jobs.length,
+            failed: 0,
+            cancelled: 0,
+          },
+          active: 0,
+          concurrency: 1,
+          running: false,
           enabled: true,
         }
       }
@@ -630,6 +712,9 @@ describe('VideoTranscoder Page.vue copy video mode', () => {
     await flushPromises()
     await flushPromises()
 
+    // 默认激活“运行环境与硬件加速”，需先切到“新建转码任务”
+    expect(view.text()).toContain('运行环境与硬件加速')
+    await switchTab(view, '新建转码任务')
     expect(view.text()).toContain('速度预设')
 
     const videoModeSelect = view.findAllComponents(VSelect)
@@ -654,6 +739,7 @@ describe('VideoTranscoder Page.vue copy video mode', () => {
     const view = mountComponent(Page, { api })
     await flushPromises()
     await flushPromises()
+    await switchTab(view, '新建转码任务')
 
     const textarea = view.find('textarea')
     expect(textarea.exists()).toBe(true)
@@ -713,24 +799,107 @@ describe('VideoTranscoder Config.vue', () => {
 })
 
 describe('VideoTranscoder Page.vue', () => {
-  it('renders hardware capabilities and the job queue', async () => {
+  it('renders three tabs, defaults to the environment tab and switches pages', async () => {
     const api = createPageApi()
     const view = mountComponent(Page, { api })
     await flushPromises()
     await flushPromises()
 
+    const tabTexts = Array.from(view.element.querySelectorAll('.v-tab'))
+      .map(node => node.textContent || '')
+    expect(tabTexts.some(text => text.includes('运行环境与硬件加速'))).toBe(true)
+    expect(tabTexts.some(text => text.includes('新建转码任务'))).toBe(true)
+    expect(tabTexts.some(text => text.includes('任务队列'))).toBe(true)
+
+    // 默认激活“运行环境与硬件加速”
     expect(view.text()).toContain('视频转码')
     expect(view.text()).toContain('GTX 1080 Ti')
     expect(view.text()).toContain('测试警告')
-    expect(view.text()).toContain('示例 (2024) - 1080p.mkv')
-    expect(view.text()).toContain('H.265 NVENC（GPU）')
-    expect(view.text()).toContain('42.5%')
+    // VWindowItem 非激活页默认不渲染：未切换前“新建转码任务”的路径输入框不存在
+    expect(view.find('textarea').exists()).toBe(false)
     expect(api.get).toHaveBeenCalledWith('plugin/VideoTranscoder/capabilities')
     expect(api.get).toHaveBeenCalledWith('plugin/VideoTranscoder/jobs')
 
+    // “新建转码任务”标签页：加入队列按钮
+    await switchTab(view, '新建转码任务')
     const buttons = Array.from(view.element.querySelectorAll('button'))
       .map(node => node.textContent || '')
     expect(buttons.some(text => text.includes('加入转码队列'))).toBe(true)
+
+    // “任务队列”标签页：任务行与统计
+    await switchTab(view, '任务队列')
+    expect(view.text()).toContain('示例 (2024) - 1080p.mkv')
+    expect(view.text()).toContain('H.265 NVENC（GPU）')
+    expect(view.text()).toContain('42.5%')
+  })
+})
+
+describe('VideoTranscoder Page.vue job queue pagination', () => {
+  it('paginates 20 rows by default, shows page 2 and supports 50 rows per page', async () => {
+    const api = createPagedPageApi(25)
+    const view = mountComponent(Page, { api })
+    await flushPromises()
+    await flushPromises()
+    await switchTab(view, '任务队列')
+
+    expect(view.text()).toContain('第 1-20 条 / 共 25 条')
+    expect(jobRowCount(view)).toBe(20)
+    expect(view.findAll('.vt-jobs-table tbody tr')[0].text()).toContain('分页示例 01.mkv')
+    expect(view.text()).toContain('共 25 条记录')
+    // 标签页头部计数基于全部任务，而非当前页
+    const jobsTab = Array.from(view.element.querySelectorAll('.v-tab'))
+      .find(node => (node.textContent || '').includes('任务队列'))
+    expect(jobsTab).toBeTruthy()
+    expect(jobsTab.textContent).toContain('25')
+
+    await clickPage(view, 2)
+    expect(view.text()).toContain('第 21-25 条 / 共 25 条')
+    expect(jobRowCount(view)).toBe(5)
+    expect(view.findAll('.vt-jobs-table tbody tr')[0].text()).toContain('分页示例 21.mkv')
+
+    const perPageSelect = view.findAllComponents(VSelect)
+      .find(node => node.props('label') === '每页条数')
+    expect(perPageSelect).toBeTruthy()
+    expect(perPageSelect.props('items')).toEqual([10, 20, 50, 100])
+    perPageSelect.setValue(50)
+    await flushPromises()
+    expect(view.text()).toContain('第 1-25 条 / 共 25 条')
+    expect(jobRowCount(view)).toBe(25)
+  })
+
+  it('clamps the current page when the job count shrinks after a refresh', async () => {
+    const api = createPagedPageApi(25)
+    const view = mountComponent(Page, { api })
+    await flushPromises()
+    await flushPromises()
+    await switchTab(view, '任务队列')
+
+    await clickPage(view, 2)
+    expect(view.text()).toContain('第 21-25 条 / 共 25 条')
+
+    // 模拟自动刷新/清理历史后任务数减少：当前页 2 越界，应收敛到第 1 页
+    api.state.jobCount = 5
+    const refreshButton = Array.from(view.element.querySelectorAll('button'))
+      .find(node => (node.textContent || '').trim() === '刷新')
+    expect(refreshButton).toBeTruthy()
+    refreshButton.click()
+    await flushPromises()
+    await flushPromises()
+
+    expect(view.text()).toContain('第 1-5 条 / 共 5 条')
+    expect(jobRowCount(view)).toBe(5)
+  })
+
+  it('keeps the empty state and hides the pager when the queue is empty', async () => {
+    const api = createPagedPageApi(0)
+    const view = mountComponent(Page, { api })
+    await flushPromises()
+    await flushPromises()
+    await switchTab(view, '任务队列')
+
+    expect(view.text()).toContain('暂无转码任务')
+    expect(view.find('.vt-jobs-table').exists()).toBe(false)
+    expect(view.find('.vt-queue-pager').exists()).toBe(false)
   })
 })
 
@@ -769,6 +938,8 @@ describe('VideoTranscoder Page.vue media scan integration', () => {
     const view = mountComponent(Page, { api })
     await flushPromises()
     await flushPromises()
+    // “媒体库筛选”入口在“新建转码任务”标签页
+    await switchTab(view, '新建转码任务')
 
     const openButton = Array.from(view.element.querySelectorAll('button'))
       .find(node => (node.textContent || '').includes('媒体库筛选'))
@@ -794,5 +965,11 @@ describe('VideoTranscoder Page.vue media scan integration', () => {
     await flushPromises()
     expect(view.text()).toContain('所选文件已在转码列表中')
     expect(view.find('textarea').element.value.split('\n')).toHaveLength(2)
+
+    // 切页后全局 notice 与已填写的路径都不丢失
+    await switchTab(view, '运行环境与硬件加速')
+    expect(view.text()).toContain('所选文件已在转码列表中')
+    await switchTab(view, '新建转码任务')
+    expect(view.find('textarea').element.value).toContain('/medias/Movies/A.mkv')
   })
 })

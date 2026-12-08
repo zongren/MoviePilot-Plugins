@@ -147,6 +147,16 @@ const VIDEO_MODE_OPTIONS = [
   { title: '复制原视频流（不重新编码，可只转音频）', value: 'copy' },
 ]
 
+// 管理页标签页：默认第一个“运行环境与硬件加速”
+const TABS = [
+  { value: 'environment', title: '运行环境与硬件加速', icon: 'mdi-expansion-card' },
+  { value: 'create', title: '新建转码任务', icon: 'mdi-filmstrip-box-multiple' },
+  { value: 'jobs', title: '任务队列', icon: 'mdi-progress-clock' },
+]
+
+// 任务队列每页条数可选项（纯前端分页）
+const PAGE_SIZE_OPTIONS = [10, 20, 50, 100]
+
 const basePath = computed(() => `plugin/${props.pluginId}`)
 const options = reactive({ ...INITIAL_OPTIONS })
 const defaults = reactive({ ...INITIAL_OPTIONS })
@@ -167,6 +177,9 @@ const submitting = ref(false)
 const actionJobId = ref('')
 const pickerOpen = ref(false)
 const scanOpen = ref(false)
+const activeTab = ref('environment')
+const jobsPage = ref(1)
+const jobsPerPage = ref(20)
 const autoRefresh = ref(true)
 const refreshing = ref(false)
 
@@ -209,6 +222,24 @@ const inplaceReplace = computed(() => (
 ))
 const canSubmit = computed(() => providerEnabled.value && paths.value.length > 0 && !submitting.value)
 const hasRunningJobs = computed(() => jobs.value.some(job => ['queued', 'running'].includes(job.status)))
+
+// ---------------------------------------------------------------- 任务队列分页（纯前端）
+// 后端 /jobs 一次返回全部记录（keep_history 上限 1000），这里只对渲染做分页。
+const jobsPerPageSize = computed(() => Math.max(1, asNumber(jobsPerPage.value, 20)))
+const jobsPageCount = computed(() => Math.max(1, Math.ceil(jobs.value.length / jobsPerPageSize.value)))
+// 当前页经过收敛后的实际页码，避免数据刷新后越界出现空白页
+const jobsCurrentPage = computed(() => Math.min(Math.max(1, asNumber(jobsPage.value, 1)), jobsPageCount.value))
+const pagedJobs = computed(() => {
+  const start = (jobsCurrentPage.value - 1) * jobsPerPageSize.value
+  return jobs.value.slice(start, start + jobsPerPageSize.value)
+})
+const jobsPageStart = computed(() => (jobs.value.length
+  ? (jobsCurrentPage.value - 1) * jobsPerPageSize.value + 1
+  : 0))
+const jobsPageEnd = computed(() => Math.min(
+  jobs.value.length,
+  jobsCurrentPage.value * jobsPerPageSize.value,
+))
 const selectedResolutionNeedsWidth = computed(() => options.resolution === 'custom')
 const selectedFpsNeedsCustom = computed(() => options.fps === 'custom')
 const SHORT_CODEC = { h264: 'H.264', hevc: 'H.265', av1: 'AV1', vp9: 'VP9' }
@@ -593,6 +624,16 @@ watch(() => options.fps, value => {
   if (value === 'custom' && !options.fps_custom) options.fps_custom = '23.976'
 })
 
+// 自动刷新/清理历史后任务数减少时，当前页码越界要自动收敛到最后一页
+watch(jobsPageCount, count => {
+  if (jobsPage.value > count) jobsPage.value = count
+})
+
+// 切换每页条数后回到第一页
+watch(jobsPerPageSize, () => {
+  jobsPage.value = 1
+})
+
 // ---------------------------------------------------------------- 生命周期
 onMounted(() => {
   loadJobs()
@@ -656,607 +697,666 @@ onBeforeUnmount(() => {
         插件尚未启用：请到“配置”页启用并保存，然后刷新本页。
       </VAlert>
 
-      <!-- 运行环境 / 硬件能力 -->
-      <VCard variant="outlined" class="mb-4 vt-cap-card">
-        <VCardItem>
-          <template #prepend>
-            <VIcon icon="mdi-expansion-card" color="primary" />
-          </template>
-          <VCardTitle class="text-subtitle-1">运行环境与硬件加速</VCardTitle>
-          <VCardSubtitle>
-            ffmpeg / ffprobe 与 NVIDIA GPU 检测结果；插件以真实测试编码结果决定是否启用 NVENC。
-          </VCardSubtitle>
-          <template #append>
-            <VBtn
-              variant="tonal"
-              size="small"
-              prepend-icon="mdi-radar"
-              :loading="capsLoading"
-              :disabled="capsLoading"
-              @click="loadCapabilities(true)"
-            >
-              重新检测
-            </VBtn>
-          </template>
-        </VCardItem>
-        <VDivider />
-        <VCardText>
-          <VProgressLinear v-if="capsLoading" indeterminate color="primary" class="mb-3" />
-          <VAlert v-if="errors.caps" type="warning" variant="tonal" density="compact" class="mb-3">
-            {{ errors.caps }}
-            <template #append>
-              <VBtn size="small" variant="text" @click="loadCapabilities(false)">重试</VBtn>
-            </template>
-          </VAlert>
+      <VTabs
+        v-model="activeTab"
+        color="primary"
+        density="comfortable"
+        show-arrows
+        class="vt-tabs"
+      >
+        <VTab
+          v-for="tab in TABS"
+          :key="tab.value"
+          :value="tab.value"
+          class="text-none"
+        >
+          <VIcon :icon="tab.icon" size="18" class="me-2" />
+          <span>{{ tab.title }}</span>
+          <VChip
+            v-if="tab.value === 'jobs' && summary.total"
+            size="x-small"
+            variant="tonal"
+            color="primary"
+            class="ms-2"
+          >
+            {{ summary.total }}
+            <template v-if="summary.running"> · 运行 {{ summary.running }}</template>
+          </VChip>
+        </VTab>
+      </VTabs>
+      <VDivider class="mb-4" />
 
-          <VRow dense>
-            <VCol cols="12" md="6">
-              <div class="vt-kv">
-                <span class="vt-kv-label">ffmpeg</span>
-                <span class="vt-kv-value">
-                  <code>{{ ffmpegInfo.path || 'ffmpeg' }}</code>
-                  <VChip size="x-small" variant="tonal" :color="ffmpegInfo.available ? 'success' : 'error'">
-                    {{ ffmpegInfo.available ? ffmpegVersion : '不可用' }}
-                  </VChip>
-                </span>
-              </div>
-              <div class="vt-kv">
-                <span class="vt-kv-label">ffprobe</span>
-                <span class="vt-kv-value">
-                  <code>{{ ffprobeInfo.path || 'ffprobe' }}</code>
-                  <VChip size="x-small" variant="tonal" :color="ffprobeInfo.available ? 'success' : 'error'">
-                    {{ ffprobeInfo.available ? ffprobeVersion : '不可用' }}
-                  </VChip>
-                </span>
-              </div>
-              <div class="vt-kv">
-                <span class="vt-kv-label">硬件解码</span>
-                <span class="vt-kv-value">
-                  <VChip
-                    size="x-small"
-                    variant="tonal"
-                    :color="(caps.hwaccels || []).includes('cuda') ? 'success' : 'info'"
-                  >
-                    {{ (caps.hwaccels || []).includes('cuda') ? 'NVDEC 可用' : 'CPU 解码' }}
-                  </VChip>
-                </span>
-              </div>
-              <div class="vt-kv">
-                <span class="vt-kv-label">检测时间</span>
-                <span class="vt-kv-value">{{ detectedAt ? formatTime(detectedAt) : '-' }}</span>
-              </div>
-            </VCol>
-            <VCol cols="12" md="6">
-              <div class="vt-kv">
-                <span class="vt-kv-label">NVIDIA GPU</span>
-                <span class="vt-kv-value">
-                  <template v-if="gpuDevices.length">
-                    <strong>{{ gpuName }}</strong>
-                    <span v-if="gpuDevices[0]?.driver" class="text-medium-emphasis">
-                      · 驱动 {{ gpuDevices[0].driver }}
+      <VWindow v-model="activeTab" class="vt-tab-window">
+        <VWindowItem value="environment">
+          <!-- 运行环境 / 硬件能力 -->
+          <VCard variant="outlined" class="vt-cap-card">
+            <VCardItem>
+              <template #prepend>
+                <VIcon icon="mdi-expansion-card" color="primary" />
+              </template>
+              <VCardTitle class="text-subtitle-1">运行环境与硬件加速</VCardTitle>
+              <VCardSubtitle>
+                ffmpeg / ffprobe 与 NVIDIA GPU 检测结果；插件以真实测试编码结果决定是否启用 NVENC。
+              </VCardSubtitle>
+              <template #append>
+                <VBtn
+                  variant="tonal"
+                  size="small"
+                  prepend-icon="mdi-radar"
+                  :loading="capsLoading"
+                  :disabled="capsLoading"
+                  @click="loadCapabilities(true)"
+                >
+                  重新检测
+                </VBtn>
+              </template>
+            </VCardItem>
+            <VDivider />
+            <VCardText>
+              <VProgressLinear v-if="capsLoading" indeterminate color="primary" class="mb-3" />
+              <VAlert v-if="errors.caps" type="warning" variant="tonal" density="compact" class="mb-3">
+                {{ errors.caps }}
+                <template #append>
+                  <VBtn size="small" variant="text" @click="loadCapabilities(false)">重试</VBtn>
+                </template>
+              </VAlert>
+
+              <VRow dense>
+                <VCol cols="12" md="6">
+                  <div class="vt-kv">
+                    <span class="vt-kv-label">ffmpeg</span>
+                    <span class="vt-kv-value">
+                      <code>{{ ffmpegInfo.path || 'ffmpeg' }}</code>
+                      <VChip size="x-small" variant="tonal" :color="ffmpegInfo.available ? 'success' : 'error'">
+                        {{ ffmpegInfo.available ? ffmpegVersion : '不可用' }}
+                      </VChip>
                     </span>
-                    <span v-if="gpuDevices[0]?.memory" class="text-medium-emphasis">
-                      · {{ gpuDevices[0].memory }}
+                  </div>
+                  <div class="vt-kv">
+                    <span class="vt-kv-label">ffprobe</span>
+                    <span class="vt-kv-value">
+                      <code>{{ ffprobeInfo.path || 'ffprobe' }}</code>
+                      <VChip size="x-small" variant="tonal" :color="ffprobeInfo.available ? 'success' : 'error'">
+                        {{ ffprobeInfo.available ? ffprobeVersion : '不可用' }}
+                      </VChip>
                     </span>
-                  </template>
-                  <span v-else class="text-medium-emphasis">{{ gpuName }}</span>
-                </span>
-              </div>
-              <div class="vt-kv">
-                <span class="vt-kv-label">NVENC 编码</span>
-                <span class="vt-kv-value vt-chips">
-                  <VTooltip v-for="item in nvencChips" :key="item.codec" location="top">
-                    <template #activator="{ props: tooltipProps }">
+                  </div>
+                  <div class="vt-kv">
+                    <span class="vt-kv-label">硬件解码</span>
+                    <span class="vt-kv-value">
                       <VChip
-                        v-bind="tooltipProps"
                         size="x-small"
                         variant="tonal"
-                        :color="item.available ? 'success' : 'default'"
+                        :color="(caps.hwaccels || []).includes('cuda') ? 'success' : 'info'"
                       >
-                        {{ item.label }}{{ item.available ? (item.tenBit ? ' 8/10-bit' : ' 8-bit') : ' 不可用' }}
+                        {{ (caps.hwaccels || []).includes('cuda') ? 'NVDEC 可用' : 'CPU 解码' }}
                       </VChip>
-                    </template>
-                    {{ item.reason }}
-                  </VTooltip>
-                </span>
-              </div>
-              <div class="vt-kv">
-                <span class="vt-kv-label">CPU 编码</span>
-                <span class="vt-kv-value vt-chips">
-                  <VChip
-                    v-for="item in cpuChips"
-                    :key="item.codec"
-                    size="x-small"
-                    variant="tonal"
-                    :color="item.available ? 'info' : 'default'"
-                  >
-                    {{ item.codec }} · {{ item.encoder }}
-                  </VChip>
-                </span>
-              </div>
-            </VCol>
-          </VRow>
-
-          <VAlert
-            v-for="(warning, index) in capWarnings"
-            :key="`warn-${index}`"
-            type="warning"
-            variant="tonal"
-            density="compact"
-            class="mt-2"
-            :text="warning"
-          />
-          <div v-if="capNotes.length" class="vt-notes mt-2">
-            <VIcon icon="mdi-information-outline" size="16" class="me-1" />
-            <span v-for="(note, index) in capNotes" :key="`note-${index}`" class="vt-note-item">{{ note }}</span>
-          </div>
-        </VCardText>
-      </VCard>
-
-      <!-- 新建任务 -->
-      <VCard variant="outlined" class="mb-4">
-        <VCardItem>
-          <template #prepend>
-            <VIcon icon="mdi-filmstrip-box-multiple" color="primary" />
-          </template>
-          <VCardTitle class="text-subtitle-1">新建转码任务</VCardTitle>
-          <VCardSubtitle>
-            选择视频文件或文件夹，设置目标编码/分辨率/帧率后加入后台队列。文件夹会递归展开其中的视频。
-            也可从媒体库按分辨率/码率筛选后批量加入。当前已输入 {{ sourceCount }} 条路径。
-          </VCardSubtitle>
-        </VCardItem>
-        <VDivider />
-        <VCardText>
-          <VTextarea
-            v-model="pathsText"
-            label="视频文件/文件夹绝对路径（每行一个）"
-            placeholder="/medias/Movies/示例 (2024)&#10;/medias/TV/示例剧/Season 01"
-            rows="3"
-            auto-grow
-            hide-details
-            class="mb-2"
-          />
-          <div class="vt-action-row">
-            <VBtn prepend-icon="mdi-folder-open-outline" variant="tonal" @click="pickerOpen = true">
-              选择视频/文件夹
-            </VBtn>
-            <VBtn prepend-icon="mdi-database-search-outline" variant="tonal" @click="scanOpen = true">
-              媒体库筛选
-            </VBtn>
-            <VBtn
-              prepend-icon="mdi-magnify-scan"
-              variant="tonal"
-              :loading="probeLoading"
-              :disabled="!paths.length || probeLoading"
-              @click="probePaths"
-            >
-              解析信息 / 预览方案
-            </VBtn>
-            <VBtn
-              variant="text"
-              prepend-icon="mdi-eraser"
-              :disabled="!paths.length && !probed.length"
-              @click="clearPaths"
-            >
-              清空
-            </VBtn>
-            <VSpacer />
-            <span class="text-caption text-medium-emphasis">
-              支持视频文件或文件夹（递归处理其中的视频）；路径必须位于插件“允许的根目录”内
-            </span>
-          </div>
-          <VAlert v-if="errors.probe" type="warning" variant="tonal" density="compact" class="mt-2">
-            {{ errors.probe }}
-          </VAlert>
-
-          <div v-if="probed.length" class="vt-probe-wrap mt-3">
-            <VTable density="compact" hover class="vt-probe-table">
-              <thead>
-                <tr>
-                  <th class="text-start">文件</th>
-                  <th class="text-start">源信息</th>
-                  <th class="text-start">预计方案</th>
-                  <th class="text-start">输出</th>
-                  <th class="text-start" style="width: 64px;">操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="item in probed" :key="item.path">
-                  <td class="vt-path-cell">
-                    <div class="text-body-2">{{ baseName(item.path) }}</div>
-                    <div class="vt-path text-caption">{{ item.path }}</div>
-                  </td>
-                  <td>
-                    <template v-if="item.ok && item.media">
-                      <div class="text-body-2">
-                        {{ item.media.video?.resolution || '-' }}
-                        · {{ item.media.video?.codec || '-' }}
-                        · {{ item.media.video?.fps_text || '-' }} fps
-                        · {{ item.media.video?.bit_depth || '-' }}-bit
-                      </div>
-                      <div class="text-caption text-medium-emphasis">
-                        {{ item.media.duration_text }} · {{ item.media.size_text }}
-                        <VChip v-if="item.media.hdr" size="x-small" color="warning" variant="tonal" class="ms-1">HDR</VChip>
-                        <VChip v-if="item.media.dolby_vision" size="x-small" color="warning" variant="tonal" class="ms-1">DV</VChip>
-                      </div>
-                      <div v-if="item.media.warnings?.length" class="text-caption text-warning mt-1">
-                        {{ item.media.warnings.join('；') }}
-                      </div>
-                    </template>
-                    <span v-else class="text-error text-body-2">{{ item.message }}</span>
-                  </td>
-                  <td>
-                    <template v-if="item.ok">
-                      <div v-if="item.plan_error" class="text-error text-body-2">{{ item.plan_error }}</div>
-                      <template v-else>
-                        <div class="text-body-2">{{ item.plan?.summary || '-' }}</div>
-                        <div v-if="item.plan?.fallback_reason" class="vt-path text-caption text-warning">
-                          {{ item.plan.fallback_reason }}
-                        </div>
+                    </span>
+                  </div>
+                  <div class="vt-kv">
+                    <span class="vt-kv-label">检测时间</span>
+                    <span class="vt-kv-value">{{ detectedAt ? formatTime(detectedAt) : '-' }}</span>
+                  </div>
+                </VCol>
+                <VCol cols="12" md="6">
+                  <div class="vt-kv">
+                    <span class="vt-kv-label">NVIDIA GPU</span>
+                    <span class="vt-kv-value">
+                      <template v-if="gpuDevices.length">
+                        <strong>{{ gpuName }}</strong>
+                        <span v-if="gpuDevices[0]?.driver" class="text-medium-emphasis">
+                          · 驱动 {{ gpuDevices[0].driver }}
+                        </span>
+                        <span v-if="gpuDevices[0]?.memory" class="text-medium-emphasis">
+                          · {{ gpuDevices[0].memory }}
+                        </span>
                       </template>
-                    </template>
-                    <span v-else class="text-medium-emphasis">-</span>
-                  </td>
-                  <td class="vt-path-cell">
-                    <div v-if="item.dest" class="vt-path text-caption">{{ item.dest }}</div>
-                    <div v-if="item.dest_error" class="text-caption text-error">{{ item.dest_error }}</div>
-                    <span v-if="!item.dest" class="text-medium-emphasis">-</span>
-                  </td>
-                  <td>
-                    <VBtn icon="mdi-close" size="x-small" variant="text" title="移除" @click="removeProbedPath(item)" />
-                  </td>
-                </tr>
-              </tbody>
-            </VTable>
-          </div>
+                      <span v-else class="text-medium-emphasis">{{ gpuName }}</span>
+                    </span>
+                  </div>
+                  <div class="vt-kv">
+                    <span class="vt-kv-label">NVENC 编码</span>
+                    <span class="vt-kv-value vt-chips">
+                      <VTooltip v-for="item in nvencChips" :key="item.codec" location="top">
+                        <template #activator="{ props: tooltipProps }">
+                          <VChip
+                            v-bind="tooltipProps"
+                            size="x-small"
+                            variant="tonal"
+                            :color="item.available ? 'success' : 'default'"
+                          >
+                            {{ item.label }}{{ item.available ? (item.tenBit ? ' 8/10-bit' : ' 8-bit') : ' 不可用' }}
+                          </VChip>
+                        </template>
+                        {{ item.reason }}
+                      </VTooltip>
+                    </span>
+                  </div>
+                  <div class="vt-kv">
+                    <span class="vt-kv-label">CPU 编码</span>
+                    <span class="vt-kv-value vt-chips">
+                      <VChip
+                        v-for="item in cpuChips"
+                        :key="item.codec"
+                        size="x-small"
+                        variant="tonal"
+                        :color="item.available ? 'info' : 'default'"
+                      >
+                        {{ item.codec }} · {{ item.encoder }}
+                      </VChip>
+                    </span>
+                  </div>
+                </VCol>
+              </VRow>
 
-          <VDivider class="my-4" />
-
-          <div class="vt-section-title">输出参数</div>
-          <VRow dense>
-            <VCol cols="12" sm="6" md="2">
-              <VSelect v-model="options.container" :items="CONTAINER_OPTIONS" label="容器" density="compact" hide-details />
-            </VCol>
-            <VCol cols="12" sm="6" md="4">
-              <VSelect v-model="options.video_mode" :items="VIDEO_MODE_OPTIONS" label="视频处理" density="compact" hide-details />
-            </VCol>
-            <VCol v-if="!copyVideo" cols="12" sm="6" md="3">
-              <VSelect v-model="options.codec" :items="codecItems" label="视频编码" density="compact" hide-details />
-            </VCol>
-            <VCol v-if="!copyVideo" cols="12" sm="6" md="3">
-              <VSelect v-model="options.quality_mode" :items="QUALITY_MODE_OPTIONS" label="质量模式" density="compact" hide-details />
-            </VCol>
-          </VRow>
-          <template v-if="!copyVideo">
-            <VRow dense class="mt-1">
-              <VCol cols="6" sm="3" md="2">
-                <VTextField
-                  v-model.number="options.quality"
-                  :label="qualityLabel"
-                  type="number"
-                  density="compact"
-                  hide-details
-                  :hint="qualityHint"
-                />
-              </VCol>
-              <VCol cols="12" sm="6" md="2">
-                <VSelect v-model="options.preset" :items="PRESET_OPTIONS" label="速度预设" density="compact" hide-details />
-              </VCol>
-              <VCol cols="12" sm="6" md="3">
-                <VSelect v-model="options.resolution" :items="RESOLUTION_OPTIONS" label="分辨率" density="compact" hide-details />
-              </VCol>
-              <VCol v-if="selectedResolutionNeedsWidth" cols="12" sm="6" md="2">
-                <VTextField
-                  v-model.number="options.custom_width"
-                  label="自定义宽度（px）"
-                  type="number"
-                  density="compact"
-                  hide-details
-                  min="320"
-                  max="7680"
-                />
-              </VCol>
-              <VCol cols="12" sm="6" md="3">
-                <VSelect v-model="options.fps" :items="FPS_OPTIONS" label="目标帧率" density="compact" hide-details />
-              </VCol>
-            </VRow>
-            <VRow dense class="mt-1">
-              <VCol v-if="selectedFpsNeedsCustom" cols="12" sm="6" md="2">
-                <VTextField
-                  v-model="options.fps_custom"
-                  label="自定义帧率"
-                  placeholder="23.976 或 24000/1001"
-                  density="compact"
-                  hide-details
-                />
-              </VCol>
-              <VCol cols="12" sm="6" md="3">
-                <VSelect v-model="options.pixel_format" :items="PIXEL_FORMAT_OPTIONS" label="像素位深" density="compact" hide-details />
-              </VCol>
-              <VCol cols="12" sm="6" md="3">
-                <VSelect v-model="options.hdr" :items="HDR_OPTIONS" label="HDR 处理" density="compact" hide-details />
-              </VCol>
-            </VRow>
-          </template>
-          <VAlert v-if="copyVideo" type="info" variant="tonal" density="compact" class="mt-3">
-            <div class="vt-plan-hint">
-              <VIcon icon="mdi-content-copy" size="18" class="me-1" />
-              已选择复制原视频流：视频不重新编码，分辨率/帧率/位深/HDR/编码器等设置不会生效；音频、字幕与容器仍按下方设置处理。
-            </div>
-          </VAlert>
-          <VRow dense class="mt-1">
-            <VCol cols="12" sm="6" md="2">
-              <VSelect v-model="options.audio_codec" :items="AUDIO_CODEC_OPTIONS" label="音频编码" density="compact" hide-details />
-            </VCol>
-            <VCol cols="6" sm="3" md="2">
-              <VTextField
-                v-model.number="options.audio_bitrate"
-                label="音频码率（kbps）"
-                type="number"
+              <VAlert
+                v-for="(warning, index) in capWarnings"
+                :key="`warn-${index}`"
+                type="warning"
+                variant="tonal"
                 density="compact"
-                hide-details
-                min="32"
-                max="640"
+                class="mt-2"
+                :text="warning"
               />
-            </VCol>
-            <VCol cols="6" sm="3" md="2">
-              <VSelect v-model="options.audio_streams" :items="AUDIO_STREAM_OPTIONS" label="音轨" density="compact" hide-details />
-            </VCol>
-            <VCol cols="12" sm="6" md="3">
-              <VSelect v-model="options.subtitle_mode" :items="SUBTITLE_OPTIONS" label="字幕" density="compact" hide-details />
-            </VCol>
-          </VRow>
+              <div v-if="capNotes.length" class="vt-notes mt-2">
+                <VIcon icon="mdi-information-outline" size="16" class="me-1" />
+                <span v-for="(note, index) in capNotes" :key="`note-${index}`" class="vt-note-item">{{ note }}</span>
+              </div>
+            </VCardText>
+          </VCard>
+        </VWindowItem>
 
-          <VExpansionPanels variant="accordion" class="mt-3">
-            <VExpansionPanel>
-              <VExpansionPanelTitle>
-                <VIcon icon="mdi-tune" size="18" class="me-2" />
-                高级选项：{{ copyVideo ? '输出位置 / 安全开关' : '加速策略 / 输出位置 / 安全开关' }}
-              </VExpansionPanelTitle>
-              <VExpansionPanelText>
-                <VRow dense>
-                  <VCol v-if="!copyVideo" cols="12" sm="6" md="3">
-                    <VSelect v-model="options.acceleration" :items="ACCELERATION_OPTIONS" label="加速策略" density="compact" hide-details />
-                  </VCol>
-                  <VCol v-if="!copyVideo" cols="12" sm="6" md="3">
-                    <VSelect v-model="options.hw_decode" :items="HW_DECODE_OPTIONS" label="硬件解码" density="compact" hide-details />
-                  </VCol>
-                  <VCol cols="12" sm="6" md="3">
-                    <VSelect v-model="options.output_mode" :items="OUTPUT_MODE_OPTIONS" label="输出位置" density="compact" hide-details />
-                  </VCol>
-                  <VCol cols="12" sm="6" md="3">
+        <VWindowItem value="create">
+          <!-- 新建任务 -->
+          <VCard variant="outlined">
+            <VCardItem>
+              <template #prepend>
+                <VIcon icon="mdi-filmstrip-box-multiple" color="primary" />
+              </template>
+              <VCardTitle class="text-subtitle-1">新建转码任务</VCardTitle>
+              <VCardSubtitle>
+                选择视频文件或文件夹，设置目标编码/分辨率/帧率后加入后台队列。文件夹会递归展开其中的视频。
+                也可从媒体库按分辨率/码率筛选后批量加入。当前已输入 {{ sourceCount }} 条路径。
+              </VCardSubtitle>
+            </VCardItem>
+            <VDivider />
+            <VCardText>
+              <VTextarea
+                v-model="pathsText"
+                label="视频文件/文件夹绝对路径（每行一个）"
+                placeholder="/medias/Movies/示例 (2024)&#10;/medias/TV/示例剧/Season 01"
+                rows="3"
+                auto-grow
+                hide-details
+                class="mb-2"
+              />
+              <div class="vt-action-row">
+                <VBtn prepend-icon="mdi-folder-open-outline" variant="tonal" @click="pickerOpen = true">
+                  选择视频/文件夹
+                </VBtn>
+                <VBtn prepend-icon="mdi-database-search-outline" variant="tonal" @click="scanOpen = true">
+                  媒体库筛选
+                </VBtn>
+                <VBtn
+                  prepend-icon="mdi-magnify-scan"
+                  variant="tonal"
+                  :loading="probeLoading"
+                  :disabled="!paths.length || probeLoading"
+                  @click="probePaths"
+                >
+                  解析信息 / 预览方案
+                </VBtn>
+                <VBtn
+                  variant="text"
+                  prepend-icon="mdi-eraser"
+                  :disabled="!paths.length && !probed.length"
+                  @click="clearPaths"
+                >
+                  清空
+                </VBtn>
+                <VSpacer />
+                <span class="text-caption text-medium-emphasis">
+                  支持视频文件或文件夹（递归处理其中的视频）；路径必须位于插件“允许的根目录”内
+                </span>
+              </div>
+              <VAlert v-if="errors.probe" type="warning" variant="tonal" density="compact" class="mt-2">
+                {{ errors.probe }}
+              </VAlert>
+
+              <div v-if="probed.length" class="vt-probe-wrap mt-3">
+                <VTable density="compact" hover class="vt-probe-table">
+                  <thead>
+                    <tr>
+                      <th class="text-start">文件</th>
+                      <th class="text-start">源信息</th>
+                      <th class="text-start">预计方案</th>
+                      <th class="text-start">输出</th>
+                      <th class="text-start" style="width: 64px;">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="item in probed" :key="item.path">
+                      <td class="vt-path-cell">
+                        <div class="text-body-2">{{ baseName(item.path) }}</div>
+                        <div class="vt-path text-caption">{{ item.path }}</div>
+                      </td>
+                      <td>
+                        <template v-if="item.ok && item.media">
+                          <div class="text-body-2">
+                            {{ item.media.video?.resolution || '-' }}
+                            · {{ item.media.video?.codec || '-' }}
+                            · {{ item.media.video?.fps_text || '-' }} fps
+                            · {{ item.media.video?.bit_depth || '-' }}-bit
+                          </div>
+                          <div class="text-caption text-medium-emphasis">
+                            {{ item.media.duration_text }} · {{ item.media.size_text }}
+                            <VChip v-if="item.media.hdr" size="x-small" color="warning" variant="tonal" class="ms-1">HDR</VChip>
+                            <VChip v-if="item.media.dolby_vision" size="x-small" color="warning" variant="tonal" class="ms-1">DV</VChip>
+                          </div>
+                          <div v-if="item.media.warnings?.length" class="text-caption text-warning mt-1">
+                            {{ item.media.warnings.join('；') }}
+                          </div>
+                        </template>
+                        <span v-else class="text-error text-body-2">{{ item.message }}</span>
+                      </td>
+                      <td>
+                        <template v-if="item.ok">
+                          <div v-if="item.plan_error" class="text-error text-body-2">{{ item.plan_error }}</div>
+                          <template v-else>
+                            <div class="text-body-2">{{ item.plan?.summary || '-' }}</div>
+                            <div v-if="item.plan?.fallback_reason" class="vt-path text-caption text-warning">
+                              {{ item.plan.fallback_reason }}
+                            </div>
+                          </template>
+                        </template>
+                        <span v-else class="text-medium-emphasis">-</span>
+                      </td>
+                      <td class="vt-path-cell">
+                        <div v-if="item.dest" class="vt-path text-caption">{{ item.dest }}</div>
+                        <div v-if="item.dest_error" class="text-caption text-error">{{ item.dest_error }}</div>
+                        <span v-if="!item.dest" class="text-medium-emphasis">-</span>
+                      </td>
+                      <td>
+                        <VBtn icon="mdi-close" size="x-small" variant="text" title="移除" @click="removeProbedPath(item)" />
+                      </td>
+                    </tr>
+                  </tbody>
+                </VTable>
+              </div>
+
+              <VDivider class="my-4" />
+
+              <div class="vt-section-title">输出参数</div>
+              <VRow dense>
+                <VCol cols="12" sm="6" md="2">
+                  <VSelect v-model="options.container" :items="CONTAINER_OPTIONS" label="容器" density="compact" hide-details />
+                </VCol>
+                <VCol cols="12" sm="6" md="4">
+                  <VSelect v-model="options.video_mode" :items="VIDEO_MODE_OPTIONS" label="视频处理" density="compact" hide-details />
+                </VCol>
+                <VCol v-if="!copyVideo" cols="12" sm="6" md="3">
+                  <VSelect v-model="options.codec" :items="codecItems" label="视频编码" density="compact" hide-details />
+                </VCol>
+                <VCol v-if="!copyVideo" cols="12" sm="6" md="3">
+                  <VSelect v-model="options.quality_mode" :items="QUALITY_MODE_OPTIONS" label="质量模式" density="compact" hide-details />
+                </VCol>
+              </VRow>
+              <template v-if="!copyVideo">
+                <VRow dense class="mt-1">
+                  <VCol cols="6" sm="3" md="2">
                     <VTextField
-                      v-model="options.filename_suffix"
-                      label="文件名后缀"
-                      placeholder=".transcoded"
+                      v-model.number="options.quality"
+                      :label="qualityLabel"
+                      type="number"
                       density="compact"
                       hide-details
+                      :hint="qualityHint"
                     />
+                  </VCol>
+                  <VCol cols="12" sm="6" md="2">
+                    <VSelect v-model="options.preset" :items="PRESET_OPTIONS" label="速度预设" density="compact" hide-details />
+                  </VCol>
+                  <VCol cols="12" sm="6" md="3">
+                    <VSelect v-model="options.resolution" :items="RESOLUTION_OPTIONS" label="分辨率" density="compact" hide-details />
+                  </VCol>
+                  <VCol v-if="selectedResolutionNeedsWidth" cols="12" sm="6" md="2">
+                    <VTextField
+                      v-model.number="options.custom_width"
+                      label="自定义宽度（px）"
+                      type="number"
+                      density="compact"
+                      hide-details
+                      min="320"
+                      max="7680"
+                    />
+                  </VCol>
+                  <VCol cols="12" sm="6" md="3">
+                    <VSelect v-model="options.fps" :items="FPS_OPTIONS" label="目标帧率" density="compact" hide-details />
                   </VCol>
                 </VRow>
                 <VRow dense class="mt-1">
-                  <VCol v-if="options.output_mode === 'directory'" cols="12" md="6">
+                  <VCol v-if="selectedFpsNeedsCustom" cols="12" sm="6" md="2">
                     <VTextField
-                      v-model="options.output_dir"
-                      label="输出目录（绝对路径）"
-                      placeholder="/medias/Transcoded"
+                      v-model="options.fps_custom"
+                      label="自定义帧率"
+                      placeholder="23.976 或 24000/1001"
                       density="compact"
                       hide-details
                     />
                   </VCol>
                   <VCol cols="12" sm="6" md="3">
-                    <VSwitch v-model="options.overwrite_existing" label="覆盖同名输出" density="compact" hide-details color="warning" />
+                    <VSelect v-model="options.pixel_format" :items="PIXEL_FORMAT_OPTIONS" label="像素位深" density="compact" hide-details />
                   </VCol>
                   <VCol cols="12" sm="6" md="3">
-                    <VSwitch v-model="options.remove_source" label="成功后删除源文件" density="compact" hide-details color="warning" />
+                    <VSelect v-model="options.hdr" :items="HDR_OPTIONS" label="HDR 处理" density="compact" hide-details />
                   </VCol>
                 </VRow>
-                <VAlert
-                  v-if="options.remove_source"
-                  type="warning"
-                  variant="tonal"
-                  density="compact"
-                  class="mt-2"
-                  :text="inplaceReplace
-                    ? '文件名后缀为空：输出会先写入临时文件，ffprobe 校验通过后原地替换源文件（文件名不变）；失败或取消会保留原片。'
-                    : '将在输出文件通过 ffprobe 校验后删除源文件；此操作不可恢复，请确认已备份原片。'"
-                />
-                <VAlert
-                  v-if="!options.filename_suffix && !options.remove_source && options.output_mode === 'sibling'"
-                  type="warning"
-                  variant="tonal"
-                  density="compact"
-                  class="mt-2"
-                  text="同目录输出时文件名后缀不能为空。如需保持文件名不变，请开启“成功后删除源文件”以原地替换源文件。"
-                />
-              </VExpansionPanelText>
-            </VExpansionPanel>
-          </VExpansionPanels>
+              </template>
+              <VAlert v-if="copyVideo" type="info" variant="tonal" density="compact" class="mt-3">
+                <div class="vt-plan-hint">
+                  <VIcon icon="mdi-content-copy" size="18" class="me-1" />
+                  已选择复制原视频流：视频不重新编码，分辨率/帧率/位深/HDR/编码器等设置不会生效；音频、字幕与容器仍按下方设置处理。
+                </div>
+              </VAlert>
+              <VRow dense class="mt-1">
+                <VCol cols="12" sm="6" md="2">
+                  <VSelect v-model="options.audio_codec" :items="AUDIO_CODEC_OPTIONS" label="音频编码" density="compact" hide-details />
+                </VCol>
+                <VCol cols="6" sm="3" md="2">
+                  <VTextField
+                    v-model.number="options.audio_bitrate"
+                    label="音频码率（kbps）"
+                    type="number"
+                    density="compact"
+                    hide-details
+                    min="32"
+                    max="640"
+                  />
+                </VCol>
+                <VCol cols="6" sm="3" md="2">
+                  <VSelect v-model="options.audio_streams" :items="AUDIO_STREAM_OPTIONS" label="音轨" density="compact" hide-details />
+                </VCol>
+                <VCol cols="12" sm="6" md="3">
+                  <VSelect v-model="options.subtitle_mode" :items="SUBTITLE_OPTIONS" label="字幕" density="compact" hide-details />
+                </VCol>
+              </VRow>
 
-          <VAlert type="info" variant="tonal" density="compact" class="mt-3">
-            <div class="vt-plan-hint">
-              <VIcon icon="mdi-lightning-bolt-outline" size="18" class="me-1" />
-              {{ planHint }}
-            </div>
-            <div class="text-caption mt-1">
-              解析结果仅作预览；加入队列时插件会按当前参数重新校验并使用最新的硬件能力。
-            </div>
-          </VAlert>
-
-          <VAlert v-if="!providerEnabled" type="warning" variant="tonal" density="compact" class="mt-3">
-            <div class="d-flex align-center flex-wrap" style="gap: 8px;">
-              <span>插件尚未启用，无法加入转码队列。请先到配置页打开“启用插件”并保存。</span>
-              <VBtn size="small" variant="text" prepend-icon="mdi-cog-outline" @click="emit('switch')">
-                去配置页
-              </VBtn>
-            </div>
-          </VAlert>
-
-          <div class="vt-submit-row">
-            <VBtn variant="text" prepend-icon="mdi-restore" @click="resetOptions">恢复默认参数</VBtn>
-            <VSpacer />
-            <VBtn
-              color="primary"
-              size="large"
-              prepend-icon="mdi-play"
-              :loading="submitting"
-              :disabled="!canSubmit"
-              @click="addJobs"
-            >
-              {{ providerEnabled ? `加入转码队列（${sourceCount}）` : '插件未启用' }}
-            </VBtn>
-          </div>
-          <VAlert v-if="errors.create" type="error" variant="tonal" density="compact" class="mt-2">
-            {{ errors.create }}
-          </VAlert>
-        </VCardText>
-      </VCard>
-
-      <!-- 任务队列 -->
-      <VCard variant="outlined" class="mb-4">
-        <VCardItem>
-          <template #prepend>
-            <VIcon icon="mdi-progress-clock" color="primary" />
-          </template>
-          <VCardTitle class="text-subtitle-1">任务队列</VCardTitle>
-          <VCardSubtitle>
-            运行中 {{ queue.active }} / {{ queue.concurrency }}；共 {{ summary.total }} 条记录
-          </VCardSubtitle>
-          <template #append>
-            <div class="vt-queue-chips">
-              <VChip size="small" color="info" variant="tonal">等待 {{ summary.queued }}</VChip>
-              <VChip size="small" color="primary" variant="tonal">运行 {{ summary.running }}</VChip>
-              <VChip size="small" color="success" variant="tonal">完成 {{ summary.completed }}</VChip>
-              <VChip size="small" color="error" variant="tonal">失败 {{ summary.failed }}</VChip>
-              <VBtn variant="text" size="small" prepend-icon="mdi-broom" @click="clearFinished">清理历史</VBtn>
-            </div>
-          </template>
-        </VCardItem>
-        <VDivider />
-        <VCardText class="pa-0">
-          <VAlert v-if="errors.jobs" type="warning" variant="tonal" density="compact" class="ma-3">
-            {{ errors.jobs }}
-          </VAlert>
-          <div v-if="!jobs.length" class="vt-empty">
-            <VIcon icon="mdi-playlist-plus" size="36" class="text-medium-emphasis" />
-            <div class="text-body-2 text-medium-emphasis mt-2">暂无转码任务。选择文件并加入队列后，进度会显示在这里。</div>
-          </div>
-          <div v-else class="vt-table-wrap">
-            <VTable density="compact" hover class="vt-jobs-table">
-              <thead>
-                <tr>
-                  <th class="text-start">文件</th>
-                  <th class="text-start" style="width: 200px;">状态 / 进度</th>
-                  <th class="text-start" style="width: 180px;">编码方案</th>
-                  <th class="text-start" style="width: 150px;">大小</th>
-                  <th class="text-start" style="width: 150px;">时间</th>
-                  <th class="text-start" style="width: 150px;">操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="job in jobs" :key="job.id">
-                  <td class="vt-path-cell">
-                    <div class="text-body-2">{{ baseName(job.source) }}</div>
-                    <div class="vt-path text-caption">{{ job.source }}</div>
-                    <div v-if="job.dest" class="vt-path text-caption text-medium-emphasis">→ {{ job.dest }}</div>
-                    <div v-if="job.error" class="text-caption text-error mt-1">{{ job.error }}</div>
-                    <VTooltip v-if="jobWarnings(job).length" location="bottom">
-                      <template #activator="{ props: tooltipProps }">
-                        <VChip
-                          v-bind="tooltipProps"
-                          size="x-small"
-                          variant="tonal"
-                          color="warning"
-                          class="mt-1"
-                          prepend-icon="mdi-alert-outline"
-                        >
-                          {{ jobWarnings(job).length }} 条警告
-                        </VChip>
-                      </template>
-                      <div class="vt-tooltip-list">
-                        <div v-for="(warning, index) in jobWarnings(job)" :key="index">• {{ warning }}</div>
-                      </div>
-                    </VTooltip>
-                  </td>
-                  <td>
-                    <VChip size="small" variant="tonal" :color="jobStatusColor(job)">
-                      {{ job.status_text || job.status }}
-                    </VChip>
-                    <VProgressLinear
-                      :model-value="job.progress || 0"
-                      :color="jobStatusColor(job)"
-                      height="6"
-                      rounded
+              <VExpansionPanels variant="accordion" class="mt-3">
+                <VExpansionPanel>
+                  <VExpansionPanelTitle>
+                    <VIcon icon="mdi-tune" size="18" class="me-2" />
+                    高级选项：{{ copyVideo ? '输出位置 / 安全开关' : '加速策略 / 输出位置 / 安全开关' }}
+                  </VExpansionPanelTitle>
+                  <VExpansionPanelText>
+                    <VRow dense>
+                      <VCol v-if="!copyVideo" cols="12" sm="6" md="3">
+                        <VSelect v-model="options.acceleration" :items="ACCELERATION_OPTIONS" label="加速策略" density="compact" hide-details />
+                      </VCol>
+                      <VCol v-if="!copyVideo" cols="12" sm="6" md="3">
+                        <VSelect v-model="options.hw_decode" :items="HW_DECODE_OPTIONS" label="硬件解码" density="compact" hide-details />
+                      </VCol>
+                      <VCol cols="12" sm="6" md="3">
+                        <VSelect v-model="options.output_mode" :items="OUTPUT_MODE_OPTIONS" label="输出位置" density="compact" hide-details />
+                      </VCol>
+                      <VCol cols="12" sm="6" md="3">
+                        <VTextField
+                          v-model="options.filename_suffix"
+                          label="文件名后缀"
+                          placeholder=".transcoded"
+                          density="compact"
+                          hide-details
+                        />
+                      </VCol>
+                    </VRow>
+                    <VRow dense class="mt-1">
+                      <VCol v-if="options.output_mode === 'directory'" cols="12" md="6">
+                        <VTextField
+                          v-model="options.output_dir"
+                          label="输出目录（绝对路径）"
+                          placeholder="/medias/Transcoded"
+                          density="compact"
+                          hide-details
+                        />
+                      </VCol>
+                      <VCol cols="12" sm="6" md="3">
+                        <VSwitch v-model="options.overwrite_existing" label="覆盖同名输出" density="compact" hide-details color="warning" />
+                      </VCol>
+                      <VCol cols="12" sm="6" md="3">
+                        <VSwitch v-model="options.remove_source" label="成功后删除源文件" density="compact" hide-details color="warning" />
+                      </VCol>
+                    </VRow>
+                    <VAlert
+                      v-if="options.remove_source"
+                      type="warning"
+                      variant="tonal"
+                      density="compact"
                       class="mt-2"
+                      :text="inplaceReplace
+                        ? '文件名后缀为空：输出会先写入临时文件，ffprobe 校验通过后原地替换源文件（文件名不变）；失败或取消会保留原片。'
+                        : '将在输出文件通过 ffprobe 校验后删除源文件；此操作不可恢复，请确认已备份原片。'"
                     />
-                    <div class="text-caption text-medium-emphasis mt-1">
-                      {{ formatPercent(job.progress) }}
-                      <span v-if="job.status === 'running'">
-                        <span v-if="job.speed"> · {{ job.speed.toFixed(2) }}x</span>
-                        <span v-if="job.fps"> · {{ job.fps.toFixed(1) }} fps</span>
-                        <span v-if="job.eta_seconds"> · 剩余 {{ formatEta(job.eta_seconds) }}</span>
-                      </span>
-                    </div>
-                  </td>
-                  <td>
-                    <div class="text-body-2">{{ job.encoder_label || job.encoder || '-' }}</div>
-                    <div class="text-caption text-medium-emphasis">
-                      {{ job.hw_decode_label || '-' }} · {{ job.bit_depth || '-' }}-bit
-                    </div>
-                    <div v-if="job.attempt > 1" class="text-caption text-warning">
-                      第 {{ job.attempt }} 次尝试
-                    </div>
-                  </td>
-                  <td class="text-body-2">
-                    <div>{{ job.source_size_text || formatSize(job.source_size) }}</div>
-                    <div v-if="job.output_size" class="text-caption text-success">
-                      → {{ job.output_size_text || formatSize(job.output_size) }}
-                    </div>
-                  </td>
-                  <td class="text-caption">
-                    <div>{{ formatTime(job.created_at) }}</div>
-                    <div v-if="job.elapsed" class="text-medium-emphasis">耗时 {{ formatDuration(job.elapsed) }}</div>
-                  </td>
-                  <td>
-                    <div class="vt-row-actions">
-                      <VBtn
-                        v-if="['queued', 'running'].includes(job.status)"
-                        size="x-small"
-                        variant="tonal"
-                        color="warning"
-                        :loading="actionJobId === job.id"
-                        @click="jobAction('cancel', job)"
-                      >
-                        取消
-                      </VBtn>
-                      <VBtn
-                        v-if="['failed', 'cancelled', 'completed'].includes(job.status)"
-                        size="x-small"
-                        variant="tonal"
-                        color="primary"
-                        :loading="actionJobId === job.id"
-                        @click="jobAction('retry', job)"
-                      >
-                        重试
-                      </VBtn>
-                      <VBtn
-                        v-if="job.status !== 'running'"
-                        size="x-small"
-                        variant="text"
-                        color="error"
-                        :loading="actionJobId === job.id"
-                        @click="jobAction('remove', job)"
-                      >
-                        移除
-                      </VBtn>
-                    </div>
-                  </td>
-                </tr>
-              </tbody>
-            </VTable>
-          </div>
-        </VCardText>
-      </VCard>
+                    <VAlert
+                      v-if="!options.filename_suffix && !options.remove_source && options.output_mode === 'sibling'"
+                      type="warning"
+                      variant="tonal"
+                      density="compact"
+                      class="mt-2"
+                      text="同目录输出时文件名后缀不能为空。如需保持文件名不变，请开启“成功后删除源文件”以原地替换源文件。"
+                    />
+                  </VExpansionPanelText>
+                </VExpansionPanel>
+              </VExpansionPanels>
+
+              <VAlert type="info" variant="tonal" density="compact" class="mt-3">
+                <div class="vt-plan-hint">
+                  <VIcon icon="mdi-lightning-bolt-outline" size="18" class="me-1" />
+                  {{ planHint }}
+                </div>
+                <div class="text-caption mt-1">
+                  解析结果仅作预览；加入队列时插件会按当前参数重新校验并使用最新的硬件能力。
+                </div>
+              </VAlert>
+
+              <VAlert v-if="!providerEnabled" type="warning" variant="tonal" density="compact" class="mt-3">
+                <div class="d-flex align-center flex-wrap" style="gap: 8px;">
+                  <span>插件尚未启用，无法加入转码队列。请先到配置页打开“启用插件”并保存。</span>
+                  <VBtn size="small" variant="text" prepend-icon="mdi-cog-outline" @click="emit('switch')">
+                    去配置页
+                  </VBtn>
+                </div>
+              </VAlert>
+
+              <div class="vt-submit-row">
+                <VBtn variant="text" prepend-icon="mdi-restore" @click="resetOptions">恢复默认参数</VBtn>
+                <VSpacer />
+                <VBtn
+                  color="primary"
+                  size="large"
+                  prepend-icon="mdi-play"
+                  :loading="submitting"
+                  :disabled="!canSubmit"
+                  @click="addJobs"
+                >
+                  {{ providerEnabled ? `加入转码队列（${sourceCount}）` : '插件未启用' }}
+                </VBtn>
+              </div>
+              <VAlert v-if="errors.create" type="error" variant="tonal" density="compact" class="mt-2">
+                {{ errors.create }}
+              </VAlert>
+            </VCardText>
+          </VCard>
+        </VWindowItem>
+
+        <VWindowItem value="jobs">
+          <!-- 任务队列 -->
+          <VCard variant="outlined">
+            <VCardItem>
+              <template #prepend>
+                <VIcon icon="mdi-progress-clock" color="primary" />
+              </template>
+              <VCardTitle class="text-subtitle-1">任务队列</VCardTitle>
+              <VCardSubtitle>
+                运行中 {{ queue.active }} / {{ queue.concurrency }}；共 {{ summary.total }} 条记录
+              </VCardSubtitle>
+              <template #append>
+                <div class="vt-queue-chips">
+                  <VChip size="small" color="info" variant="tonal">等待 {{ summary.queued }}</VChip>
+                  <VChip size="small" color="primary" variant="tonal">运行 {{ summary.running }}</VChip>
+                  <VChip size="small" color="success" variant="tonal">完成 {{ summary.completed }}</VChip>
+                  <VChip size="small" color="error" variant="tonal">失败 {{ summary.failed }}</VChip>
+                  <VBtn variant="text" size="small" prepend-icon="mdi-broom" @click="clearFinished">清理历史</VBtn>
+                </div>
+              </template>
+            </VCardItem>
+            <VDivider />
+            <VCardText class="pa-0">
+              <VAlert v-if="errors.jobs" type="warning" variant="tonal" density="compact" class="ma-3">
+                {{ errors.jobs }}
+              </VAlert>
+              <div v-if="!jobs.length" class="vt-empty">
+                <VIcon icon="mdi-playlist-plus" size="36" class="text-medium-emphasis" />
+                <div class="text-body-2 text-medium-emphasis mt-2">暂无转码任务。选择文件并加入队列后，进度会显示在这里。</div>
+              </div>
+              <div v-else class="vt-table-wrap">
+                <VTable density="compact" hover class="vt-jobs-table">
+                  <thead>
+                    <tr>
+                      <th class="text-start">文件</th>
+                      <th class="text-start" style="width: 200px;">状态 / 进度</th>
+                      <th class="text-start" style="width: 180px;">编码方案</th>
+                      <th class="text-start" style="width: 150px;">大小</th>
+                      <th class="text-start" style="width: 150px;">时间</th>
+                      <th class="text-start" style="width: 150px;">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="job in pagedJobs" :key="job.id">
+                      <td class="vt-path-cell">
+                        <div class="text-body-2">{{ baseName(job.source) }}</div>
+                        <div class="vt-path text-caption">{{ job.source }}</div>
+                        <div v-if="job.dest" class="vt-path text-caption text-medium-emphasis">→ {{ job.dest }}</div>
+                        <div v-if="job.error" class="text-caption text-error mt-1">{{ job.error }}</div>
+                        <VTooltip v-if="jobWarnings(job).length" location="bottom">
+                          <template #activator="{ props: tooltipProps }">
+                            <VChip
+                              v-bind="tooltipProps"
+                              size="x-small"
+                              variant="tonal"
+                              color="warning"
+                              class="mt-1"
+                              prepend-icon="mdi-alert-outline"
+                            >
+                              {{ jobWarnings(job).length }} 条警告
+                            </VChip>
+                          </template>
+                          <div class="vt-tooltip-list">
+                            <div v-for="(warning, index) in jobWarnings(job)" :key="index">• {{ warning }}</div>
+                          </div>
+                        </VTooltip>
+                      </td>
+                      <td>
+                        <VChip size="small" variant="tonal" :color="jobStatusColor(job)">
+                          {{ job.status_text || job.status }}
+                        </VChip>
+                        <VProgressLinear
+                          :model-value="job.progress || 0"
+                          :color="jobStatusColor(job)"
+                          height="6"
+                          rounded
+                          class="mt-2"
+                        />
+                        <div class="text-caption text-medium-emphasis mt-1">
+                          {{ formatPercent(job.progress) }}
+                          <span v-if="job.status === 'running'">
+                            <span v-if="job.speed"> · {{ job.speed.toFixed(2) }}x</span>
+                            <span v-if="job.fps"> · {{ job.fps.toFixed(1) }} fps</span>
+                            <span v-if="job.eta_seconds"> · 剩余 {{ formatEta(job.eta_seconds) }}</span>
+                          </span>
+                        </div>
+                      </td>
+                      <td>
+                        <div class="text-body-2">{{ job.encoder_label || job.encoder || '-' }}</div>
+                        <div class="text-caption text-medium-emphasis">
+                          {{ job.hw_decode_label || '-' }} · {{ job.bit_depth || '-' }}-bit
+                        </div>
+                        <div v-if="job.attempt > 1" class="text-caption text-warning">
+                          第 {{ job.attempt }} 次尝试
+                        </div>
+                      </td>
+                      <td class="text-body-2">
+                        <div>{{ job.source_size_text || formatSize(job.source_size) }}</div>
+                        <div v-if="job.output_size" class="text-caption text-success">
+                          → {{ job.output_size_text || formatSize(job.output_size) }}
+                        </div>
+                      </td>
+                      <td class="text-caption">
+                        <div>{{ formatTime(job.created_at) }}</div>
+                        <div v-if="job.elapsed" class="text-medium-emphasis">耗时 {{ formatDuration(job.elapsed) }}</div>
+                      </td>
+                      <td>
+                        <div class="vt-row-actions">
+                          <VBtn
+                            v-if="['queued', 'running'].includes(job.status)"
+                            size="x-small"
+                            variant="tonal"
+                            color="warning"
+                            :loading="actionJobId === job.id"
+                            @click="jobAction('cancel', job)"
+                          >
+                            取消
+                          </VBtn>
+                          <VBtn
+                            v-if="['failed', 'cancelled', 'completed'].includes(job.status)"
+                            size="x-small"
+                            variant="tonal"
+                            color="primary"
+                            :loading="actionJobId === job.id"
+                            @click="jobAction('retry', job)"
+                          >
+                            重试
+                          </VBtn>
+                          <VBtn
+                            v-if="job.status !== 'running'"
+                            size="x-small"
+                            variant="text"
+                            color="error"
+                            :loading="actionJobId === job.id"
+                            @click="jobAction('remove', job)"
+                          >
+                            移除
+                          </VBtn>
+                        </div>
+                      </td>
+                    </tr>
+                  </tbody>
+                </VTable>
+              </div>
+              <!-- 任务队列分页：仅对渲染做前端分页，统计仍基于全部任务 -->
+              <div v-if="jobs.length" class="vt-queue-pager">
+                <span class="text-caption text-medium-emphasis">
+                  第 {{ jobsPageStart }}-{{ jobsPageEnd }} 条 / 共 {{ jobs.length }} 条
+                </span>
+                <VSpacer />
+                <VSelect
+                  v-model="jobsPerPage"
+                  :items="PAGE_SIZE_OPTIONS"
+                  label="每页条数"
+                  density="compact"
+                  hide-details
+                  class="vt-page-size"
+                />
+                <VPagination
+                  v-model="jobsPage"
+                  :length="jobsPageCount"
+                  :total-visible="7"
+                  density="compact"
+                  class="vt-queue-pagination"
+                />
+              </div>
+            </VCardText>
+          </VCard>
+        </VWindowItem>
+      </VWindow>
 
       <div class="text-caption text-medium-emphasis vt-footer">
         提示：NVENC 只负责“编码”，源编码不支持 NVDEC 时插件会自动用 CPU 解码；显卡不支持的编码会自动回退 CPU。
@@ -1401,6 +1501,23 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.vt-queue-pager {
+  align-items: center;
+  border-top: 1px solid rgba(var(--v-theme-on-surface), 0.08);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 8px 12px;
+}
+
+.vt-page-size {
+  max-width: 140px;
+}
+
+.vt-queue-pagination {
+  margin-left: auto;
 }
 
 .vt-empty {
