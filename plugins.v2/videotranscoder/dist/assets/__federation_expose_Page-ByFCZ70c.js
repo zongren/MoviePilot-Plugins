@@ -573,31 +573,41 @@ const _hoisted_19$1 = {
   class: "text-caption text-medium-emphasis mt-1"
 };
 const _hoisted_20$1 = { class: "vt-result-head mt-2" };
-const _hoisted_21$1 = { class: "vt-table-wrap mt-2" };
+const _hoisted_21$1 = { class: "text-caption text-medium-emphasis" };
 const _hoisted_22$1 = {
+  key: 0,
+  class: "vt-group-head"
+};
+const _hoisted_23$1 = { class: "vt-group-label" };
+const _hoisted_24$1 = {
+  key: 0,
+  class: "vt-path text-caption text-medium-emphasis"
+};
+const _hoisted_25$1 = { class: "text-caption text-medium-emphasis" };
+const _hoisted_26$1 = {
   class: "text-center",
   style: {"width":"48px"}
 };
-const _hoisted_23$1 = { class: "text-center" };
-const _hoisted_24$1 = { class: "vt-path-cell" };
-const _hoisted_25$1 = { class: "text-body-2" };
-const _hoisted_26$1 = { class: "vt-path text-caption text-medium-emphasis" };
-const _hoisted_27$1 = { class: "text-body-2" };
-const _hoisted_28$1 = { class: "text-body-2" };
+const _hoisted_27$1 = { class: "text-center" };
+const _hoisted_28$1 = { class: "vt-path-cell" };
 const _hoisted_29$1 = { class: "text-body-2" };
-const _hoisted_30$1 = { class: "text-body-2" };
+const _hoisted_30$1 = { class: "vt-path text-caption text-medium-emphasis" };
 const _hoisted_31$1 = { class: "text-body-2" };
-const _hoisted_32$1 = {
+const _hoisted_32$1 = { class: "text-body-2" };
+const _hoisted_33$1 = { class: "text-body-2" };
+const _hoisted_34$1 = { class: "text-body-2" };
+const _hoisted_35$1 = { class: "text-body-2" };
+const _hoisted_36$1 = {
   key: 1,
   class: "text-caption text-medium-emphasis mt-1"
 };
-const _hoisted_33$1 = { class: "vt-path text-body-2" };
-const _hoisted_34$1 = { class: "text-caption text-error" };
-const _hoisted_35$1 = {
+const _hoisted_37$1 = { class: "vt-path text-body-2" };
+const _hoisted_38$1 = { class: "text-caption text-error" };
+const _hoisted_39$1 = {
   key: 0,
   class: "text-caption text-medium-emphasis mt-2"
 };
-const _hoisted_36$1 = { class: "text-caption text-medium-emphasis" };
+const _hoisted_40$1 = { class: "text-caption text-medium-emphasis" };
 
 const {computed: computed$1,onBeforeUnmount: onBeforeUnmount$1,onMounted: onMounted$1,reactive: reactive$1,ref: ref$1,watch: watch$1} = await importShared('vue');
 
@@ -703,12 +713,31 @@ const selected = ref$1([]);
 
 let pollTimer = null;
 
+// 目录唯一标识：同一 path 可能对应多个媒体库（shared/aliases），必须用后端 root.key 区分
+function makeRootKey(path, name) {
+  const text = String(path || '').trim();
+  const label = String(name || '').trim();
+  return label ? `${text}::${label}` : text
+}
+
+function uniqueValues(values) {
+  const seen = new Set();
+  const list = [];
+  for (const value of values) {
+    if (!value || seen.has(value)) continue
+    seen.add(value);
+    list.push(value);
+  }
+  return list
+}
+
 const rootsList = computed$1(() => {
   const seen = new Set();
   const list = [];
   for (const root of [...scanRoots.value, ...manualRoots.value]) {
-    if (!root || !root.path || seen.has(root.path)) continue
-    seen.add(root.path);
+    if (!root || !root.path || !root.key) continue
+    if (seen.has(root.key)) continue
+    seen.add(root.key);
     list.push(root);
   }
   return list
@@ -726,8 +755,45 @@ const showResults = computed$1(() => Boolean(scan.value) && (!isRunning.value ||
 const allSelected = computed$1(() => resultRows.value.length > 0 && selected.value.length === resultRows.value.length);
 const someSelected = computed$1(() => selected.value.length > 0);
 
+// 结果分组：按 rows 顺序分组，不重排行；旧快照无 group_* 字段时退回单表展示
+const hasGroupData = computed$1(() => resultRows.value.some(
+  row => row && (row.group_key || row.group_path || row.group_label),
+));
+
+const resultGroups = computed$1(() => {
+  const groups = [];
+  const index = new Map();
+  for (const row of resultRows.value) {
+    if (!row || !row.path) continue
+    const key = String(row.group_key || row.group_path || '__ungrouped__');
+    let group = index.get(key);
+    if (!group) {
+      group = {
+        key,
+        label: String(row.group_label || '') || (row.group_path ? baseName(row.group_path) : '未分组'),
+        path: String(row.group_path || ''),
+        media_type: String(row.group_media_type || ''),
+        rows: [],
+      };
+      index.set(key, group);
+      groups.push(group);
+    }
+    group.rows.push(row);
+  }
+  return groups
+});
+
+const displayGroups = computed$1(() => {
+  if (!resultRows.value.length) return []
+  if (!hasGroupData.value) {
+    // 旧扫描快照：没有分组字段时保持原来的单表展示
+    return [{ key: '__legacy__', label: '', path: '', media_type: '', rows: resultRows.value }]
+  }
+  return resultGroups.value
+});
+
 const disallowedSelected = computed$1(() => rootsList.value
-  .filter(root => selectedRootSet.value.has(root.path) && root.allowed === false));
+  .filter(root => selectedRootSet.value.has(root.key) && root.allowed === false));
 
 const limitsText = computed$1(() => {
   const info = asObject(limits.value);
@@ -765,9 +831,10 @@ const phaseText = computed$1(() => {
 });
 
 const pickerInitialPath = computed$1(() => {
-  const first = selectedRoots.value[0] || '';
-  if (!first) return ''
-  return isVideoFile(baseName(first)) ? parentPath(first) : first
+  const first = rootsList.value.find(root => selectedRootSet.value.has(root.key));
+  const path = first?.path || '';
+  if (!path) return ''
+  return isVideoFile(baseName(path)) ? parentPath(path) : path
 });
 
 // ---------------------------------------------------------------- 请求封装
@@ -793,34 +860,132 @@ function rootAllowed(path, allowedList = allowedRoots.value) {
 
 function normalizeRoot(raw) {
   const path = String(raw?.path || '').trim().replace(/\/+$/, '') || String(raw?.path || '').trim();
+  const name = String(raw?.name || '');
   return {
     path,
-    name: String(raw?.name || ''),
+    name,
+    key: String(raw?.key || makeRootKey(path, name)),
     media_type: String(raw?.media_type || ''),
+    media_category: String(raw?.media_category || ''),
     storage: String(raw?.storage || ''),
     source: String(raw?.source || 'library'),
+    priority: asNumber(raw?.priority, 999),
     allowed: raw?.allowed === undefined || raw?.allowed === null ? null : Boolean(raw.allowed),
     exists: raw?.exists === undefined ? true : Boolean(raw.exists),
+    shared: Boolean(raw?.shared),
+    aliases: asArray(raw?.aliases).map(item => String(item || '')).filter(Boolean),
     manual: false,
   }
 }
 
-function ensureRootChips(paths) {
-  for (const item of asArray(paths)) {
-    const path = String(item || '').trim();
+// 恢复历史扫描/旧快照时补齐目录 chip：新接口 roots 为对象数组；旧快照的 path 字符串
+// 不做立即补 chip，等 /scan/roots 加载完成后由 reconcileSelectedRoots 映射成真实 key
+function ensureRootChips(items) {
+  for (const item of asArray(items)) {
+    const isObject = Boolean(item) && typeof item === 'object';
+    if (!isObject) continue
+    const path = String(item?.path || '').trim().replace(/\/+$/, '');
     if (!path) continue
-    if (rootsList.value.some(root => root.path === path)) continue
+    const name = String(item?.name || '');
+    const key = String(item?.key || makeRootKey(path, name));
+    if (rootsList.value.some(root => root.key === key)) continue
     manualRoots.value.push({
       path,
-      name: baseName(path),
-      media_type: '',
+      name,
+      key,
+      media_type: String(item?.media_type || ''),
+      media_category: String(item?.media_category || ''),
       storage: 'local',
       source: 'manual',
+      priority: 999,
       allowed: rootAllowed(path),
       exists: true,
+      shared: false,
+      aliases: [],
       manual: true,
     });
   }
+}
+
+// 把 snapshot.roots（新：对象数组，旧：path 字符串数组）映射为选中的 key 列表
+function rootsToKeys(items) {
+  const keys = [];
+  for (const item of asArray(items)) {
+    if (item === null || item === undefined) continue
+    if (typeof item !== 'object') {
+      const path = String(item || '').trim();
+      if (!path) continue
+      const matches = rootsList.value.filter(root => root.path === path);
+      if (matches.length) keys.push(...matches.map(root => root.key));
+      else keys.push(path); // 旧快照：先按 path 兜底，目录加载完成后再重映射
+      continue
+    }
+    const path = String(item.path || '').trim();
+    if (!path) continue
+    keys.push(String(item.key || makeRootKey(path, item.name || '')));
+  }
+  return uniqueValues(keys)
+}
+
+// 旧快照的 path 选中态在目录加载完成后转换成真实 key
+function reconcileSelectedRoots() {
+  if (!selectedRoots.value.length || !rootsList.value.length) return
+  const known = new Set(rootsList.value.map(root => root.key));
+  const pathMap = new Map();
+  for (const root of rootsList.value) {
+    if (!pathMap.has(root.path)) pathMap.set(root.path, []);
+    pathMap.get(root.path).push(root.key);
+  }
+  const next = [];
+  for (const key of selectedRoots.value) {
+    if (known.has(key)) {
+      next.push(key);
+      continue
+    }
+    const matches = pathMap.get(key);
+    if (matches) next.push(...matches);
+    else next.push(key);
+  }
+  selectedRoots.value = uniqueValues(next);
+}
+
+// 清理与后端目录重复的手动/兜底 chip（包括旧快照按 path 造的临时 chip）
+function pruneManualRootDuplicates() {
+  if (!scanRoots.value.length || !manualRoots.value.length) return
+  manualRoots.value = manualRoots.value.filter(root => {
+    if (scanRoots.value.some(item => item.key === root.key)) return false
+    const legacyPathKey = !String(root.key || '').includes('::');
+    if (legacyPathKey && scanRoots.value.some(item => item.path === root.path)) return false
+    return true
+  });
+}
+
+// 旧快照的 roots 只给了 path 且该目录不在后端目录列表里时，补一个手动 chip 便于取消选中
+function ensureLegacySelectedChips() {
+  for (const key of selectedRoots.value) {
+    const path = String(key || '');
+    if (!path || !path.startsWith('/') || path.includes('::')) continue
+    if (rootsList.value.some(root => root.key === path || root.path === path)) continue
+    manualRoots.value.push({
+      path,
+      name: baseName(path),
+      key: path,
+      media_type: '',
+      media_category: '',
+      storage: 'local',
+      source: 'manual',
+      priority: 999,
+      allowed: rootAllowed(path),
+      exists: true,
+      shared: false,
+      aliases: [],
+      manual: true,
+    });
+  }
+}
+
+function addSelectedRoot(key) {
+  if (key && !selectedRootSet.value.has(key)) selectedRoots.value.push(key);
 }
 
 async function loadRoots() {
@@ -834,9 +999,14 @@ async function loadRoots() {
     limits.value = asObject(body.limits);
     rootWarnings.value = asArray(body.warnings).filter(Boolean);
     if (!rootsInitialized.value && !rootsTouched.value) {
-      selectedRoots.value = scanRoots.value.filter(root => root.exists !== false).map(root => root.path);
+      // 默认全选所有自动检测目录（同一 path 的不同媒体库也要分别选中）
+      selectedRoots.value = scanRoots.value.filter(root => root.exists !== false).map(root => root.key);
       rootsInitialized.value = true;
     }
+    // 先清理旧快照按 path 造的临时 chip，再做 path→key 映射，避免 path key 被临时 chip 认成有效 key
+    pruneManualRootDuplicates();
+    reconcileSelectedRoots();
+    ensureLegacySelectedChips();
   } catch (error) {
     rootsError.value = errorMessage(error, '扫描目录读取失败，请点击重试');
   } finally {
@@ -844,22 +1014,22 @@ async function loadRoots() {
   }
 }
 
-function isRootSelected(path) {
-  return selectedRootSet.value.has(path)
+function isRootSelected(key) {
+  return selectedRootSet.value.has(key)
 }
 
-function toggleRoot(path) {
+function toggleRoot(rootKey) {
   rootsTouched.value = true;
-  const index = selectedRoots.value.indexOf(path);
+  const index = selectedRoots.value.indexOf(rootKey);
   if (index >= 0) selectedRoots.value.splice(index, 1);
-  else selectedRoots.value.push(path);
+  else selectedRoots.value.push(rootKey);
 }
 
 function selectAllRoots() {
   rootsTouched.value = true;
   selectedRoots.value = rootsList.value
     .filter(root => root.exists !== false)
-    .map(root => root.path);
+    .map(root => root.key);
 }
 
 function clearRoots() {
@@ -867,10 +1037,10 @@ function clearRoots() {
   selectedRoots.value = [];
 }
 
-function removeManualRoot(path) {
+function removeManualRoot(rootKey) {
   rootsTouched.value = true;
-  manualRoots.value = manualRoots.value.filter(root => root.path !== path);
-  selectedRoots.value = selectedRoots.value.filter(item => item !== path);
+  manualRoots.value = manualRoots.value.filter(root => root.key !== rootKey);
+  selectedRoots.value = selectedRoots.value.filter(item => item !== rootKey);
 }
 
 function rootLabel(root) {
@@ -884,13 +1054,25 @@ function rootIcon(root) {
   return 'mdi-folder-multiple-outline'
 }
 
+// shared 目录：同一 path 还被哪些媒体库使用（后端 aliases 给出其它 name）
+function rootSharedNames(root) {
+  return uniqueValues([
+    root?.name || baseName(root?.path),
+    ...asArray(root?.aliases).map(item => String(item || '')),
+  ])
+}
+
 function rootTooltip(root) {
   const lines = [root?.path || ''];
   if (root?.media_type) lines.push(`类型：${root.media_type}`);
+  if (root?.media_category) lines.push(`媒体分类：${root.media_category}`);
   if (root?.source) lines.push(`来源：${root.source}`);
   if (root?.exists === false) lines.push('目录不存在');
   if (root?.allowed === false) lines.push('不在允许的根目录内，加入队列前需调整配置');
   if (root?.manual) lines.push('手动添加');
+  if (root?.shared) {
+    lines.push(`同一目录同时被 ${rootSharedNames(root).join(' / ')} 媒体库使用`);
+  }
   return lines.filter(Boolean).join('\n')
 }
 
@@ -900,22 +1082,32 @@ function onPickerConfirm(picked) {
   for (const item of asArray(picked)) {
     const path = String(item || '').trim();
     if (!path) continue
-    if (rootsList.value.some(root => root.path === path)) continue
-    manualRoots.value.push({
-      path,
-      name: baseName(path),
-      media_type: '',
-      storage: 'local',
-      source: 'manual',
-      allowed: rootAllowed(path),
-      exists: true,
-      manual: true,
-    });
-    added += 1;
-  }
-  for (const item of asArray(picked)) {
-    const path = String(item || '').trim();
-    if (path && !selectedRootSet.value.has(path)) selectedRoots.value.push(path);
+    const existing = rootsList.value.filter(root => root.path === path);
+    if (existing.length) {
+      for (const root of existing) addSelectedRoot(root.key);
+      continue
+    }
+    // 手动目录/文件用 path 作为 key
+    const key = path;
+    if (!rootsList.value.some(root => root.key === key)) {
+      manualRoots.value.push({
+        path,
+        name: baseName(path),
+        key,
+        media_type: '',
+        media_category: '',
+        storage: 'local',
+        source: 'manual',
+        priority: 999,
+        allowed: rootAllowed(path),
+        exists: true,
+        shared: false,
+        aliases: [],
+        manual: true,
+      });
+      added += 1;
+    }
+    addSelectedRoot(key);
   }
   if (added) scanNotice.value = { type: 'success', text: `已添加 ${added} 个手动目录/文件` };
 }
@@ -996,12 +1188,30 @@ function applySnapshot(snapshot) {
   const previousId = scan.value?.id;
   scan.value = data;
   snapshotFilters(data);
-  ensureRootChips(asArray(data.roots));
-  if (asArray(data.roots).length && !rootsTouched.value) {
-    selectedRoots.value = asArray(data.roots).map(item => String(item));
+  const roots = asArray(data.roots);
+  ensureRootChips(roots);
+  if (roots.length && !rootsTouched.value) {
+    selectedRoots.value = rootsToKeys(roots);
   }
   if (previousId && previousId !== data.id) selected.value = [];
   rootsInitialized.value = true;
+  reconcileSelectedRoots();
+  ensureLegacySelectedChips();
+}
+
+// 目录对象 → start 请求的 roots 项；手动目录的 name 用 basename、媒体类型留空
+function rootPayload(rootKey) {
+  const root = rootsList.value.find(item => item.key === rootKey);
+  if (!root) {
+    const path = String(rootKey || '').trim();
+    return { path, name: baseName(path), media_type: '', media_category: '' }
+  }
+  return {
+    path: root.path,
+    name: root.name || baseName(root.path),
+    media_type: root.media_type || '',
+    media_category: root.media_category || '',
+  }
 }
 
 async function startScan() {
@@ -1019,7 +1229,8 @@ async function startScan() {
   scanNotice.value = null;
   try {
     const body = await apiPost(`${basePath.value}/scan/start`, {
-      roots: selectedRoots.value.slice(),
+      // 契约 C2：roots 传对象数组，保留媒体库名称/类型用于分组标签
+      roots: selectedRoots.value.map(rootPayload),
       filters: currentFilters(),
     });
     if (!body || body.success === false) throw new Error(body?.message || '扫描启动失败')
@@ -1149,6 +1360,33 @@ function toggleRow(path, value) {
 function selectAllRows(value) {
   if (value) selected.value = resultRows.value.map(row => row.path).filter(Boolean);
   else selected.value = [];
+}
+
+// 分组选择：组头/组表头的全选只影响本组，全局全选仍跨所有组
+function groupSelected(group) {
+  const rows = asArray(group?.rows).filter(row => row?.path);
+  return rows.length > 0 && rows.every(row => selectedSet.value.has(row.path))
+}
+
+function groupIndeterminate(group) {
+  const rows = asArray(group?.rows).filter(row => row?.path);
+  return rows.some(row => selectedSet.value.has(row.path)) && !groupSelected(group)
+}
+
+function groupSelectedCount(group) {
+  return asArray(group?.rows).filter(row => row?.path && selectedSet.value.has(row.path)).length
+}
+
+function toggleGroup(group, value) {
+  const paths = asArray(group?.rows).map(row => row?.path).filter(Boolean);
+  if (value) {
+    for (const path of paths) {
+      if (!selectedSet.value.has(path)) selected.value.push(path);
+    }
+  } else {
+    const remove = new Set(paths);
+    selected.value = selected.value.filter(path => !remove.has(path));
+  }
 }
 
 function addSelected() {
@@ -1372,17 +1610,17 @@ return (_ctx, _cache) => {
                     ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_3$1, [
                         (_openBlock$1(true), _createElementBlock$1(_Fragment$1, null, _renderList$1(rootsList.value, (root) => {
                           return (_openBlock$1(), _createBlock$1(_component_VChip, {
-                            key: root.path,
+                            key: root.key,
                             color: root.allowed === false ? 'warning' : 'primary',
-                            variant: isRootSelected(root.path) ? 'flat' : 'tonal',
+                            variant: isRootSelected(root.key) ? 'flat' : 'tonal',
                             closable: root.manual,
                             class: _normalizeClass(["vt-root-chip", {
-                'vt-root-chip--selected': isRootSelected(root.path),
-                'vt-root-chip--idle': !isRootSelected(root.path),
+                'vt-root-chip--selected': isRootSelected(root.key),
+                'vt-root-chip--idle': !isRootSelected(root.key),
               }]),
                             title: rootTooltip(root),
-                            onClick: $event => (toggleRoot(root.path)),
-                            "onClick:close": $event => (removeManualRoot(root.path))
+                            onClick: $event => (toggleRoot(root.key)),
+                            "onClick:close": $event => (removeManualRoot(root.key))
                           }, {
                             default: _withCtx$1(() => [
                               _createVNode$1(_component_VIcon, {
@@ -1391,9 +1629,18 @@ return (_ctx, _cache) => {
                                 icon: rootIcon(root)
                               }, null, 8, ["icon"]),
                               _createTextVNode$1(" " + _toDisplayString$1(rootLabel(root)) + " ", 1),
-                              (isRootSelected(root.path))
+                              (root.shared)
                                 ? (_openBlock$1(), _createBlock$1(_component_VIcon, {
                                     key: 0,
+                                    end: "",
+                                    size: "14",
+                                    icon: "mdi-link-variant",
+                                    class: "ms-1"
+                                  }))
+                                : _createCommentVNode$1("", true),
+                              (isRootSelected(root.key))
+                                ? (_openBlock$1(), _createBlock$1(_component_VIcon, {
+                                    key: 1,
                                     end: "",
                                     size: "16",
                                     icon: "mdi-check",
@@ -1402,7 +1649,7 @@ return (_ctx, _cache) => {
                                 : _createCommentVNode$1("", true),
                               (root.allowed === false)
                                 ? (_openBlock$1(), _createBlock$1(_component_VIcon, {
-                                    key: 1,
+                                    key: 2,
                                     end: "",
                                     size: "14",
                                     icon: "mdi-alert-outline",
@@ -1933,6 +2180,7 @@ return (_ctx, _cache) => {
                                   ]))]),
                                   _: 1
                                 }, 8, ["disabled"]),
+                                _createElementVNode$1("span", _hoisted_21$1, " 已选 " + _toDisplayString$1(selected.value.length) + " / 共 " + _toDisplayString$1(resultRows.value.length), 1),
                                 _createVNode$1(_component_VSpacer),
                                 (rowsLoading.value)
                                   ? (_openBlock$1(), _createBlock$1(_component_VProgressLinear, {
@@ -1943,125 +2191,186 @@ return (_ctx, _cache) => {
                                     }))
                                   : _createCommentVNode$1("", true)
                               ]),
-                              _createElementVNode$1("div", _hoisted_21$1, [
-                                _createVNode$1(_component_VTable, {
-                                  density: "compact",
-                                  hover: "",
-                                  class: "vt-scan-table"
-                                }, {
-                                  default: _withCtx$1(() => [
-                                    _createElementVNode$1("thead", null, [
-                                      _createElementVNode$1("tr", null, [
-                                        _createElementVNode$1("th", _hoisted_22$1, [
-                                          _createVNode$1(_component_VCheckbox, {
-                                            "model-value": allSelected.value,
-                                            indeterminate: someSelected.value && !allSelected.value,
-                                            density: "compact",
-                                            "hide-details": "",
-                                            "onUpdate:modelValue": selectAllRows
-                                          }, null, 8, ["model-value", "indeterminate"])
-                                        ]),
-                                        _cache[33] || (_cache[33] = _createElementVNode$1("th", { class: "text-start" }, "文件", -1)),
-                                        _cache[34] || (_cache[34] = _createElementVNode$1("th", {
-                                          class: "text-start",
-                                          style: {"width":"150px"}
-                                        }, "分辨率", -1)),
-                                        _cache[35] || (_cache[35] = _createElementVNode$1("th", {
-                                          class: "text-start",
-                                          style: {"width":"100px"}
-                                        }, "帧率", -1)),
-                                        _cache[36] || (_cache[36] = _createElementVNode$1("th", {
-                                          class: "text-start",
-                                          style: {"width":"120px"}
-                                        }, "码率", -1)),
-                                        _cache[37] || (_cache[37] = _createElementVNode$1("th", {
-                                          class: "text-start",
-                                          style: {"width":"100px"}
-                                        }, "大小", -1)),
-                                        _cache[38] || (_cache[38] = _createElementVNode$1("th", {
-                                          class: "text-start",
-                                          style: {"width":"100px"}
-                                        }, "时长", -1)),
-                                        _cache[39] || (_cache[39] = _createElementVNode$1("th", {
-                                          class: "text-start",
-                                          style: {"width":"170px"}
-                                        }, "编码", -1))
-                                      ])
-                                    ]),
-                                    _createElementVNode$1("tbody", null, [
-                                      (_openBlock$1(true), _createElementBlock$1(_Fragment$1, null, _renderList$1(resultRows.value, (row) => {
-                                        return (_openBlock$1(), _createElementBlock$1("tr", {
-                                          key: row.path
-                                        }, [
-                                          _createElementVNode$1("td", _hoisted_23$1, [
-                                            _createVNode$1(_component_VCheckbox, {
-                                              "model-value": selectedSet.value.has(row.path),
-                                              density: "compact",
-                                              "hide-details": "",
-                                              "onUpdate:modelValue": value => toggleRow(row.path, value)
-                                            }, null, 8, ["model-value", "onUpdate:modelValue"])
+                              (_openBlock$1(true), _createElementBlock$1(_Fragment$1, null, _renderList$1(displayGroups.value, (group) => {
+                                return (_openBlock$1(), _createElementBlock$1("div", {
+                                  key: group.key,
+                                  class: "vt-result-group"
+                                }, [
+                                  (hasGroupData.value)
+                                    ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_22$1, [
+                                        _createVNode$1(_component_VCheckbox, {
+                                          "model-value": groupSelected(group),
+                                          indeterminate: groupIndeterminate(group),
+                                          density: "compact",
+                                          "hide-details": "",
+                                          "aria-label": `全选 ${group.label}`,
+                                          "onUpdate:modelValue": value => toggleGroup(group, value)
+                                        }, null, 8, ["model-value", "indeterminate", "aria-label", "onUpdate:modelValue"]),
+                                        _createElementVNode$1("span", _hoisted_23$1, _toDisplayString$1(group.label), 1),
+                                        _createVNode$1(_component_VChip, {
+                                          size: "x-small",
+                                          variant: "tonal",
+                                          color: "primary"
+                                        }, {
+                                          default: _withCtx$1(() => [
+                                            _createTextVNode$1(_toDisplayString$1(group.rows.length) + " 个视频 ", 1)
                                           ]),
-                                          _createElementVNode$1("td", _hoisted_24$1, [
-                                            _createElementVNode$1("div", _hoisted_25$1, _toDisplayString$1(row.name || _unref$1(baseName)(row.path)), 1),
-                                            _createElementVNode$1("div", _hoisted_26$1, _toDisplayString$1(row.directory || _unref$1(parentPath)(row.path)), 1)
-                                          ]),
-                                          _createElementVNode$1("td", null, [
-                                            _createElementVNode$1("div", _hoisted_27$1, _toDisplayString$1(row.resolution || '-'), 1),
-                                            (resolutionChip(row))
-                                              ? (_openBlock$1(), _createBlock$1(_component_VChip, {
-                                                  key: 0,
-                                                  size: "x-small",
-                                                  variant: "tonal",
-                                                  color: "warning",
-                                                  class: "mt-1"
-                                                }, {
-                                                  default: _withCtx$1(() => [
-                                                    _createTextVNode$1(_toDisplayString$1(resolutionChip(row)), 1)
-                                                  ]),
-                                                  _: 2
-                                                }, 1024))
-                                              : _createCommentVNode$1("", true)
-                                          ]),
-                                          _createElementVNode$1("td", _hoisted_28$1, _toDisplayString$1(fpsText(row)), 1),
-                                          _createElementVNode$1("td", _hoisted_29$1, _toDisplayString$1(bitrateText(row)), 1),
-                                          _createElementVNode$1("td", _hoisted_30$1, _toDisplayString$1(sizeText(row)), 1),
-                                          _createElementVNode$1("td", _hoisted_31$1, _toDisplayString$1(durationText(row)), 1),
-                                          _createElementVNode$1("td", null, [
-                                            _createVNode$1(_component_VChip, {
+                                          _: 2
+                                        }, 1024),
+                                        (group.path)
+                                          ? (_openBlock$1(), _createElementBlock$1("span", _hoisted_24$1, _toDisplayString$1(group.path), 1))
+                                          : _createCommentVNode$1("", true),
+                                        (group.media_type)
+                                          ? (_openBlock$1(), _createBlock$1(_component_VChip, {
+                                              key: 1,
                                               size: "x-small",
                                               variant: "tonal",
                                               color: "info"
                                             }, {
                                               default: _withCtx$1(() => [
-                                                _createTextVNode$1(_toDisplayString$1(row.codec_label || row.codec || '-'), 1)
+                                                _createTextVNode$1(_toDisplayString$1(group.media_type), 1)
                                               ]),
                                               _: 2
-                                            }, 1024),
-                                            (row.hdr)
-                                              ? (_openBlock$1(), _createBlock$1(_component_VChip, {
-                                                  key: 0,
+                                            }, 1024))
+                                          : _createCommentVNode$1("", true),
+                                        _createVNode$1(_component_VSpacer),
+                                        _createElementVNode$1("span", _hoisted_25$1, " 已选 " + _toDisplayString$1(groupSelectedCount(group)) + " / " + _toDisplayString$1(group.rows.length), 1)
+                                      ]))
+                                    : _createCommentVNode$1("", true),
+                                  _createElementVNode$1("div", {
+                                    class: _normalizeClass(["vt-table-wrap", hasGroupData.value ? 'mt-1' : 'mt-2'])
+                                  }, [
+                                    _createVNode$1(_component_VTable, {
+                                      density: "compact",
+                                      hover: "",
+                                      class: "vt-scan-table"
+                                    }, {
+                                      default: _withCtx$1(() => [
+                                        _createElementVNode$1("thead", null, [
+                                          _createElementVNode$1("tr", null, [
+                                            _createElementVNode$1("th", _hoisted_26$1, [
+                                              (hasGroupData.value)
+                                                ? (_openBlock$1(), _createBlock$1(_component_VCheckbox, {
+                                                    key: 0,
+                                                    "model-value": groupSelected(group),
+                                                    indeterminate: groupIndeterminate(group),
+                                                    density: "compact",
+                                                    "hide-details": "",
+                                                    "aria-label": `全选 ${group.label}`,
+                                                    "onUpdate:modelValue": value => toggleGroup(group, value)
+                                                  }, null, 8, ["model-value", "indeterminate", "aria-label", "onUpdate:modelValue"]))
+                                                : (_openBlock$1(), _createBlock$1(_component_VCheckbox, {
+                                                    key: 1,
+                                                    "model-value": allSelected.value,
+                                                    indeterminate: someSelected.value && !allSelected.value,
+                                                    density: "compact",
+                                                    "hide-details": "",
+                                                    "onUpdate:modelValue": selectAllRows
+                                                  }, null, 8, ["model-value", "indeterminate"]))
+                                            ]),
+                                            _cache[33] || (_cache[33] = _createElementVNode$1("th", { class: "text-start" }, "文件", -1)),
+                                            _cache[34] || (_cache[34] = _createElementVNode$1("th", {
+                                              class: "text-start",
+                                              style: {"width":"150px"}
+                                            }, "分辨率", -1)),
+                                            _cache[35] || (_cache[35] = _createElementVNode$1("th", {
+                                              class: "text-start",
+                                              style: {"width":"100px"}
+                                            }, "帧率", -1)),
+                                            _cache[36] || (_cache[36] = _createElementVNode$1("th", {
+                                              class: "text-start",
+                                              style: {"width":"120px"}
+                                            }, "码率", -1)),
+                                            _cache[37] || (_cache[37] = _createElementVNode$1("th", {
+                                              class: "text-start",
+                                              style: {"width":"100px"}
+                                            }, "大小", -1)),
+                                            _cache[38] || (_cache[38] = _createElementVNode$1("th", {
+                                              class: "text-start",
+                                              style: {"width":"100px"}
+                                            }, "时长", -1)),
+                                            _cache[39] || (_cache[39] = _createElementVNode$1("th", {
+                                              class: "text-start",
+                                              style: {"width":"170px"}
+                                            }, "编码", -1))
+                                          ])
+                                        ]),
+                                        _createElementVNode$1("tbody", null, [
+                                          (_openBlock$1(true), _createElementBlock$1(_Fragment$1, null, _renderList$1(group.rows, (row) => {
+                                            return (_openBlock$1(), _createElementBlock$1("tr", {
+                                              key: row.path
+                                            }, [
+                                              _createElementVNode$1("td", _hoisted_27$1, [
+                                                _createVNode$1(_component_VCheckbox, {
+                                                  "model-value": selectedSet.value.has(row.path),
+                                                  density: "compact",
+                                                  "hide-details": "",
+                                                  "onUpdate:modelValue": value => toggleRow(row.path, value)
+                                                }, null, 8, ["model-value", "onUpdate:modelValue"])
+                                              ]),
+                                              _createElementVNode$1("td", _hoisted_28$1, [
+                                                _createElementVNode$1("div", _hoisted_29$1, _toDisplayString$1(row.name || _unref$1(baseName)(row.path)), 1),
+                                                _createElementVNode$1("div", _hoisted_30$1, _toDisplayString$1(row.directory || _unref$1(parentPath)(row.path)), 1)
+                                              ]),
+                                              _createElementVNode$1("td", null, [
+                                                _createElementVNode$1("div", _hoisted_31$1, _toDisplayString$1(row.resolution || '-'), 1),
+                                                (resolutionChip(row))
+                                                  ? (_openBlock$1(), _createBlock$1(_component_VChip, {
+                                                      key: 0,
+                                                      size: "x-small",
+                                                      variant: "tonal",
+                                                      color: "warning",
+                                                      class: "mt-1"
+                                                    }, {
+                                                      default: _withCtx$1(() => [
+                                                        _createTextVNode$1(_toDisplayString$1(resolutionChip(row)), 1)
+                                                      ]),
+                                                      _: 2
+                                                    }, 1024))
+                                                  : _createCommentVNode$1("", true)
+                                              ]),
+                                              _createElementVNode$1("td", _hoisted_32$1, _toDisplayString$1(fpsText(row)), 1),
+                                              _createElementVNode$1("td", _hoisted_33$1, _toDisplayString$1(bitrateText(row)), 1),
+                                              _createElementVNode$1("td", _hoisted_34$1, _toDisplayString$1(sizeText(row)), 1),
+                                              _createElementVNode$1("td", _hoisted_35$1, _toDisplayString$1(durationText(row)), 1),
+                                              _createElementVNode$1("td", null, [
+                                                _createVNode$1(_component_VChip, {
                                                   size: "x-small",
                                                   variant: "tonal",
-                                                  color: "warning",
-                                                  class: "ms-1"
+                                                  color: "info"
                                                 }, {
-                                                  default: _withCtx$1(() => [...(_cache[40] || (_cache[40] = [
-                                                    _createTextVNode$1("HDR", -1)
-                                                  ]))]),
-                                                  _: 1
-                                                }))
-                                              : _createCommentVNode$1("", true),
-                                            (row.bit_depth && row.bit_depth !== 8)
-                                              ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_32$1, _toDisplayString$1(row.bit_depth) + "-bit ", 1))
-                                              : _createCommentVNode$1("", true)
-                                          ])
-                                        ]))
-                                      }), 128))
-                                    ])
-                                  ]),
-                                  _: 1
-                                })
-                              ])
+                                                  default: _withCtx$1(() => [
+                                                    _createTextVNode$1(_toDisplayString$1(row.codec_label || row.codec || '-'), 1)
+                                                  ]),
+                                                  _: 2
+                                                }, 1024),
+                                                (row.hdr)
+                                                  ? (_openBlock$1(), _createBlock$1(_component_VChip, {
+                                                      key: 0,
+                                                      size: "x-small",
+                                                      variant: "tonal",
+                                                      color: "warning",
+                                                      class: "ms-1"
+                                                    }, {
+                                                      default: _withCtx$1(() => [...(_cache[40] || (_cache[40] = [
+                                                        _createTextVNode$1("HDR", -1)
+                                                      ]))]),
+                                                      _: 1
+                                                    }))
+                                                  : _createCommentVNode$1("", true),
+                                                (row.bit_depth && row.bit_depth !== 8)
+                                                  ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_36$1, _toDisplayString$1(row.bit_depth) + "-bit ", 1))
+                                                  : _createCommentVNode$1("", true)
+                                              ])
+                                            ]))
+                                          }), 128))
+                                        ])
+                                      ]),
+                                      _: 2
+                                    }, 1024)
+                                  ], 2)
+                                ]))
+                              }), 128))
                             ], 64)),
                         (scanErrors.value.length)
                           ? (_openBlock$1(), _createBlock$1(_component_VExpansionPanels, {
@@ -2090,12 +2399,12 @@ return (_ctx, _cache) => {
                                             key: `${item.path}-${index}`,
                                             class: "vt-scan-error"
                                           }, [
-                                            _createElementVNode$1("div", _hoisted_33$1, _toDisplayString$1(item.path), 1),
-                                            _createElementVNode$1("div", _hoisted_34$1, _toDisplayString$1(item.message || '-'), 1)
+                                            _createElementVNode$1("div", _hoisted_37$1, _toDisplayString$1(item.path), 1),
+                                            _createElementVNode$1("div", _hoisted_38$1, _toDisplayString$1(item.message || '-'), 1)
                                           ]))
                                         }), 128)),
                                         (failedCount.value > scanErrors.value.length)
-                                          ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_35$1, " 仅显示前 " + _toDisplayString$1(scanErrors.value.length) + " 条，共 " + _toDisplayString$1(failedCount.value) + " 个文件无法读取。 ", 1))
+                                          ? (_openBlock$1(), _createElementBlock$1("div", _hoisted_39$1, " 仅显示前 " + _toDisplayString$1(scanErrors.value.length) + " 条，共 " + _toDisplayString$1(failedCount.value) + " 个文件无法读取。 ", 1))
                                           : _createCommentVNode$1("", true)
                                       ]),
                                       _: 1
@@ -2116,7 +2425,7 @@ return (_ctx, _cache) => {
             _createVNode$1(_component_VDivider),
             _createVNode$1(_component_VCardActions, { class: "vt-scan-actions" }, {
               default: _withCtx$1(() => [
-                _createElementVNode$1("span", _hoisted_36$1, [
+                _createElementVNode$1("span", _hoisted_40$1, [
                   _createTextVNode$1(" 已选 " + _toDisplayString$1(selected.value.length) + " / " + _toDisplayString$1(resultRows.value.length) + " 个视频 ", 1),
                   (isRunning.value)
                     ? (_openBlock$1(), _createElementBlock$1(_Fragment$1, { key: 0 }, [
@@ -2166,7 +2475,7 @@ return (_ctx, _cache) => {
 }
 
 };
-const ScanDialog = /*#__PURE__*/_export_sfc(_sfc_main$1, [['__scopeId',"data-v-3980a029"]]);
+const ScanDialog = /*#__PURE__*/_export_sfc(_sfc_main$1, [['__scopeId',"data-v-a0245104"]]);
 
 const {resolveComponent:_resolveComponent,createVNode:_createVNode,createElementVNode:_createElementVNode,toDisplayString:_toDisplayString,createTextVNode:_createTextVNode,withCtx:_withCtx,openBlock:_openBlock,createBlock:_createBlock,createCommentVNode:_createCommentVNode,renderList:_renderList,Fragment:_Fragment,createElementBlock:_createElementBlock,unref:_unref,mergeProps:_mergeProps} = await importShared('vue');
 

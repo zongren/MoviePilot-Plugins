@@ -74,6 +74,11 @@ function jobRowCount(view) {
   return view.findAll('.vt-jobs-table tbody tr').length
 }
 
+// 媒体库筛选弹窗里 teleport 到 body 的目录 chips
+function rootChips() {
+  return Array.from(document.body.querySelectorAll('.vt-root-chip'))
+}
+
 const DEFAULTS = {
   container: 'mkv',
   codec: 'hevc',
@@ -307,32 +312,112 @@ describe('VideoTranscoder ScanDialog.vue', () => {
     success: true,
     roots: [
       {
-        path: '/medias/Movies',
-        name: '电影',
+        path: '/medias/Cartoon',
+        name: 'Cartoon_Movies',
         media_type: 'movie',
+        media_category: 'Cartoon',
+        key: '/medias/Cartoon::Cartoon_Movies',
+        priority: 1,
         storage: 'local',
         source: 'library',
         allowed: true,
         exists: true,
+        shared: true,
+        aliases: ['Cartoon_TV'],
       },
       {
-        path: '/media2/TV',
-        name: '',
+        path: '/medias/Cartoon',
+        name: 'Cartoon_TV',
         media_type: 'tv',
+        media_category: 'Cartoon',
+        key: '/medias/Cartoon::Cartoon_TV',
+        priority: 2,
+        storage: 'local',
+        source: 'library',
+        allowed: true,
+        exists: true,
+        shared: true,
+        aliases: ['Cartoon_Movies'],
+      },
+      {
+        path: '/medias/Movies',
+        name: 'Anime_Movies',
+        media_type: 'movie',
+        media_category: 'Anime',
+        key: '/medias/Movies::Anime_Movies',
+        priority: 3,
+        storage: 'local',
+        source: 'library',
+        allowed: true,
+        exists: true,
+        shared: true,
+        aliases: ['Movies'],
+      },
+      {
+        path: '/medias/Anime',
+        name: 'Anime_TV',
+        media_type: 'tv',
+        media_category: 'Anime',
+        key: '/medias/Anime::Anime_TV',
+        priority: 4,
         storage: 'local',
         source: 'library',
         allowed: false,
         exists: true,
+        shared: false,
+        aliases: [],
+      },
+      {
+        path: '/medias/Movies',
+        name: 'Movies',
+        media_type: 'movie',
+        media_category: 'Movies',
+        key: '/medias/Movies::Movies',
+        priority: 5,
+        storage: 'local',
+        source: 'library',
+        allowed: true,
+        exists: true,
+        shared: true,
+        aliases: ['Anime_Movies'],
+      },
+      {
+        path: '/medias/TV',
+        name: 'TV',
+        media_type: 'tv',
+        media_category: 'TV',
+        key: '/medias/TV::TV',
+        priority: 6,
+        storage: 'local',
+        source: 'library',
+        allowed: false,
+        exists: true,
+        shared: false,
+        aliases: [],
       },
     ],
     configured: [],
-    allowed_roots: ['/medias'],
+    allowed_roots: ['/medias/Cartoon', '/medias/Movies'],
     warnings: ['自动检测媒体库失败，已回退到“允许的根目录”'],
     limits: { max_files: 20000, max_results: 2000, workers: 4 },
   }
 
+  const GROUP_MOVIES = {
+    group_key: '/medias/Movies',
+    group_label: 'Anime_Movies / Movies',
+    group_path: '/medias/Movies',
+    group_media_type: 'movie',
+  }
+  const GROUP_CARTOON = {
+    group_key: '/medias/Cartoon',
+    group_label: 'Cartoon_Movies / Cartoon_TV',
+    group_path: '/medias/Cartoon',
+    group_media_type: 'movie / tv',
+  }
+
   const ROWS = [
     {
+      ...GROUP_MOVIES,
       path: '/medias/Movies/4K电影 (2024)/4K电影 (2024).mkv',
       name: '4K电影 (2024).mkv',
       directory: '/medias/Movies/4K电影 (2024)',
@@ -356,6 +441,7 @@ describe('VideoTranscoder ScanDialog.vue', () => {
       container: 'mkv',
     },
     {
+      ...GROUP_MOVIES,
       path: '/medias/Movies/1080p电影/1080p电影.mp4',
       name: '1080p电影.mp4',
       directory: '/medias/Movies/1080p电影',
@@ -378,6 +464,30 @@ describe('VideoTranscoder ScanDialog.vue', () => {
       hdr: false,
       container: 'mp4',
     },
+    {
+      ...GROUP_CARTOON,
+      path: '/medias/Cartoon/动画示例.mkv',
+      name: '动画示例.mkv',
+      directory: '/medias/Cartoon',
+      width: 1920,
+      height: 1080,
+      resolution: '1920x1080',
+      resolution_class: '1080p',
+      resolution_label: '1080p',
+      fps: 25,
+      fps_text: '25',
+      bit_rate: 3000000,
+      bit_rate_text: '3.0 Mbps',
+      size: 1073741824,
+      size_text: '1.0 GB',
+      duration: 1500,
+      duration_text: '25:00',
+      codec: 'h264',
+      codec_label: 'H.264 / AVC',
+      bit_depth: 8,
+      hdr: false,
+      container: 'mkv',
+    },
   ]
 
   const FILTERS = {
@@ -392,6 +502,26 @@ describe('VideoTranscoder ScanDialog.vue', () => {
     keyword: '',
   }
 
+  function rootByName(name) {
+    return SCAN_ROOTS.roots.find(root => root.name === name)
+  }
+
+  function rootsByNames(names) {
+    return names.map(name => {
+      const root = rootByName(name)
+      return {
+        path: root.path,
+        name: root.name,
+        media_type: root.media_type,
+        media_category: root.media_category,
+        key: root.key,
+      }
+    })
+  }
+
+  // 恢复历史扫描时选中的 4 个目录（两组同 path 的媒体库各保留两条）
+  const RESTORED_ROOT_NAMES = ['Cartoon_Movies', 'Cartoon_TV', 'Anime_Movies', 'Movies']
+
   function completedScan() {
     return {
       id: 'scan-1',
@@ -399,12 +529,12 @@ describe('VideoTranscoder ScanDialog.vue', () => {
       status_text: '已完成',
       phase: 'done',
       message: '扫描完成',
-      roots: ['/medias/Movies'],
+      roots: rootsByNames(RESTORED_ROOT_NAMES),
       filters: { ...FILTERS },
       filters_text: '分辨率≥2160p；码率≥10Mbps',
       total: 12,
       scanned: 12,
-      matched: 2,
+      matched: 3,
       failed: 1,
       progress: 100,
       truncated: false,
@@ -427,7 +557,7 @@ describe('VideoTranscoder ScanDialog.vue', () => {
       status_text: '扫描中',
       phase: 'probing',
       message: '扫描中',
-      roots: ['/medias/Movies'],
+      roots: rootsByNames(SCAN_ROOTS.roots.map(root => root.name)),
       filters: { ...FILTERS },
       filters_text: '分辨率≥2160p；码率≥10Mbps',
       total: 100,
@@ -475,46 +605,10 @@ describe('VideoTranscoder ScanDialog.vue', () => {
     }
   }
 
-  it('loads auto-detected roots, warns about disallowed folders and toggles directory chips', async () => {
-    const api = createScanApi()
-    const view = mountComponent(ScanDialog, { api, modelValue: false })
-    await view.setProps({ modelValue: true })
-    await flushPromises()
-    await flushPromises()
-
-    expect(api.get).toHaveBeenCalledWith('plugin/VideoTranscoder/scan/roots')
-    expect(document.body.textContent).toContain('电影')
-    expect(document.body.textContent).toContain('自动检测媒体库失败')
-    // 默认全选检测到的目录（含不在允许根目录内的目录，仍允许扫描但给出警示）
-    expect(document.body.textContent).toContain('不在“允许的根目录”内')
-    expect(findButton('开始扫描').disabled).toBe(false)
-
-    // 点击目录 chip 可切换勾选状态
-    const movieChip = Array.from(document.body.querySelectorAll('.vt-root-chip'))
-      .find(node => (node.textContent || '').includes('电影'))
-    expect(movieChip).toBeTruthy()
-    movieChip.click()
-    await flushPromises()
-    findButton('开始扫描').click()
-    await flushPromises()
-    const startCall = api.post.mock.calls.find(([url]) => url === 'plugin/VideoTranscoder/scan/start')
-    expect(startCall).toBeTruthy()
-    expect(startCall[1].roots).toEqual(['/media2/TV'])
-
-    findButton('清空目录').click()
-    await flushPromises()
-    expect(findButton('开始扫描').disabled).toBe(true)
-
-    findButton('全选媒体库').click()
-    await flushPromises()
-    expect(findButton('开始扫描').disabled).toBe(false)
-  })
-
-  it('keeps unselected root chips visible after restoring a scan (VChip model-value regression)', async () => {
-    // 回归：Vuetify 3.7 的 VChip modelValue=false 会让整个 chip 渲染为注释节点而不可见，
-    // 因此目录 chip 的选中态不能用 :model-value 表达，否则恢复扫描后未选目录会全部消失。
+  // 恢复历史扫描：status 接口直接返回 completed 快照
+  function createCompletedApi() {
     const completed = completedScan()
-    const api = {
+    return {
       get: vi.fn(async url => {
         if (url === 'plugin/VideoTranscoder/scan/roots') return SCAN_ROOTS
         throw new Error(`unexpected GET ${url}`)
@@ -524,32 +618,97 @@ describe('VideoTranscoder ScanDialog.vue', () => {
         throw new Error(`unexpected POST ${url}`)
       }),
     }
+  }
+
+  function groupHeadNodes() {
+    return Array.from(document.body.querySelectorAll('.vt-group-head'))
+  }
+
+  it('loads all 6 library roots, shows shared hints and toggles chips by key', async () => {
+    const api = createScanApi()
     const view = mountComponent(ScanDialog, { api, modelValue: false })
     await view.setProps({ modelValue: true })
     await flushPromises()
     await flushPromises()
 
-    const chips = Array.from(document.body.querySelectorAll('.vt-root-chip'))
-    expect(chips).toHaveLength(2)
-    expect(chips.filter(node => node.classList.contains('vt-root-chip--selected'))).toHaveLength(1)
-    expect(chips.filter(node => node.classList.contains('vt-root-chip--idle'))).toHaveLength(1)
-    expect(document.body.textContent).toContain('已选 1')
+    expect(api.get).toHaveBeenCalledWith('plugin/VideoTranscoder/scan/roots')
+    let chips = rootChips()
+    expect(chips).toHaveLength(6)
+    for (const name of ['Cartoon_Movies', 'Cartoon_TV', 'Anime_Movies', 'Anime_TV', 'Movies', 'TV']) {
+      expect(chips.some(node => (node.textContent || '').includes(name))).toBe(true)
+    }
+    // shared 目录提示：同一 path 同时被多个媒体库使用
+    const cartoonMoviesChip = chips.find(node => (node.textContent || '').includes('Cartoon_Movies'))
+    expect(cartoonMoviesChip.getAttribute('title'))
+      .toContain('同一目录同时被 Cartoon_Movies / Cartoon_TV 媒体库使用')
+    // 默认全选 6 个
+    expect(chips.filter(node => node.classList.contains('vt-root-chip--selected'))).toHaveLength(6)
+    expect(document.body.textContent).toContain('已选 6')
+    expect(document.body.textContent).toContain('不在“允许的根目录”内')
+    expect(findButton('开始扫描').disabled).toBe(false)
 
-    // 点击未选中的目录后：仍然可见、变为选中，且已选计数增加
-    const tvChip = chips.find(node => (node.textContent || '').includes('TV'))
+    // 按 key 取消 Anime_Movies：同 path 的 Movies 仍保持选中
+    const animeMoviesChip = chips.find(node => (node.textContent || '').includes('Anime_Movies'))
+    animeMoviesChip.click()
+    await flushPromises()
+    expect(document.body.textContent).toContain('已选 5')
+
+    findButton('开始扫描').click()
+    await flushPromises()
+    const startCall = api.post.mock.calls.find(([url]) => url === 'plugin/VideoTranscoder/scan/start')
+    expect(startCall).toBeTruthy()
+    expect(startCall[1].roots).toHaveLength(5)
+    expect(startCall[1].roots).toContainEqual({
+      path: '/medias/Movies',
+      name: 'Movies',
+      media_type: 'movie',
+      media_category: 'Movies',
+    })
+    expect(startCall[1].roots).not.toContainEqual(expect.objectContaining({ name: 'Anime_Movies' }))
+    for (const root of startCall[1].roots) {
+      expect(Object.keys(root).sort()).toEqual(['media_category', 'media_type', 'name', 'path'])
+    }
+
+    findButton('清空目录').click()
+    await flushPromises()
+    expect(findButton('开始扫描').disabled).toBe(true)
+
+    findButton('全选媒体库').click()
+    await flushPromises()
+    chips = rootChips()
+    expect(chips.filter(node => node.classList.contains('vt-root-chip--selected'))).toHaveLength(6)
+    expect(findButton('开始扫描').disabled).toBe(false)
+  })
+
+  it('keeps unselected root chips visible after restoring a scan (VChip model-value regression)', async () => {
+    // 回归：Vuetify 3.7 的 VChip modelValue=false 会让整个 chip 渲染为注释节点而不可见，
+    // 因此目录 chip 的选中态不能用 :model-value 表达，否则恢复扫描后未选目录会全部消失。
+    const api = createCompletedApi()
+    const view = mountComponent(ScanDialog, { api, modelValue: false })
+    await view.setProps({ modelValue: true })
+    await flushPromises()
+    await flushPromises()
+
+    const chips = rootChips()
+    expect(chips).toHaveLength(6)
+    expect(chips.filter(node => node.classList.contains('vt-root-chip--selected'))).toHaveLength(4)
+    expect(chips.filter(node => node.classList.contains('vt-root-chip--idle'))).toHaveLength(2)
+    expect(document.body.textContent).toContain('已选 4')
+
+    // 点击未选中的 TV 目录后：仍然可见、变为选中，且已选计数增加
+    const tvChip = chips.find(node => (node.textContent || '').trim() === 'TV')
     expect(tvChip).toBeTruthy()
     tvChip.click()
     await flushPromises()
-    const chipsAfter = Array.from(document.body.querySelectorAll('.vt-root-chip'))
-    expect(chipsAfter).toHaveLength(2)
-    expect(chipsAfter.filter(node => node.classList.contains('vt-root-chip--selected'))).toHaveLength(2)
-    expect(document.body.textContent).toContain('已选 2')
+    expect(rootChips()).toHaveLength(6)
+    expect(rootChips().filter(node => node.classList.contains('vt-root-chip--selected'))).toHaveLength(5)
+    expect(document.body.textContent).toContain('已选 5')
   })
 
-  it('applies the 4K high-bitrate preset and posts the contract request body', async () => {
+  it('applies the 4K high-bitrate preset and posts object roots in the contract request body', async () => {
     const running = runningScan()
     const api = createScanApi({
-      startResponse: { success: true, scan_id: 'scan-1', message: '扫描已开始：2 个目录', scan: running },
+      startResponse: { success: true, scan_id: 'scan-1', message: '扫描已开始：6 个目录', scan: running },
       statusResponse: running,
     })
     const view = mountComponent(ScanDialog, { api, modelValue: false })
@@ -565,7 +724,19 @@ describe('VideoTranscoder ScanDialog.vue', () => {
 
     const startCall = api.post.mock.calls.find(([url]) => url === 'plugin/VideoTranscoder/scan/start')
     expect(startCall).toBeTruthy()
-    expect(startCall[1].roots).toEqual(['/medias/Movies', '/media2/TV'])
+    expect(startCall[1].roots).toHaveLength(6)
+    expect(startCall[1].roots[0]).toEqual({
+      path: '/medias/Cartoon',
+      name: 'Cartoon_Movies',
+      media_type: 'movie',
+      media_category: 'Cartoon',
+    })
+    expect(startCall[1].roots[2]).toEqual({
+      path: '/medias/Movies',
+      name: 'Anime_Movies',
+      media_type: 'movie',
+      media_category: 'Anime',
+    })
     expect(startCall[1].filters).toEqual({
       min_resolution: '2160p',
       max_resolution: 'any',
@@ -587,20 +758,8 @@ describe('VideoTranscoder ScanDialog.vue', () => {
     expect(api.post).toHaveBeenCalledWith('plugin/VideoTranscoder/scan/cancel', { scan_id: 'scan-1' })
   })
 
-  it('restores an existing scan, renders rows, selects all and emits the selected paths', async () => {
-    const completed = completedScan()
-    const api = {
-      get: vi.fn(async url => {
-        if (url === 'plugin/VideoTranscoder/scan/roots') return SCAN_ROOTS
-        throw new Error(`unexpected GET ${url}`)
-      }),
-      post: vi.fn(async (url, body) => {
-        if (url === 'plugin/VideoTranscoder/scan/status') {
-          return { success: true, scan: completed, include_rows: Boolean(body?.include_rows) }
-        }
-        throw new Error(`unexpected POST ${url}`)
-      }),
-    }
+  it('restores a grouped scan, renders group headers in order and emits all selected paths', async () => {
+    const api = createCompletedApi()
     const view = mountComponent(ScanDialog, { api, modelValue: false })
     await view.setProps({ modelValue: true })
     await flushPromises()
@@ -613,29 +772,44 @@ describe('VideoTranscoder ScanDialog.vue', () => {
     )
     expect(api.post).toHaveBeenCalledWith(
       'plugin/VideoTranscoder/scan/status',
-      expect.objectContaining({ include_rows: true }),
-    )
-    expect(api.post).toHaveBeenCalledWith(
-      'plugin/VideoTranscoder/scan/status',
       expect.objectContaining({ scan_id: 'scan-1', include_rows: true }),
     )
-    expect(document.body.textContent).toContain('4K电影 (2024).mkv')
-    expect(document.body.textContent).toContain('3840x2160')
-    expect(document.body.textContent).toContain('H.265 / HEVC')
-    expect(document.body.textContent).toContain('20.0 Mbps')
-    expect(document.body.textContent).toContain('共扫描 12 个视频，匹配 2 个，探测失败 1 个')
+
+    // 分组头：label / 条数 / 路径 / media_type，按 rows 顺序展示（单组也会显示）
+    const heads = groupHeadNodes()
+    expect(heads).toHaveLength(2)
+    expect(heads[0].textContent).toContain('Anime_Movies / Movies')
+    expect(heads[0].textContent).toContain('2 个视频')
+    expect(heads[0].textContent).toContain('/medias/Movies')
+    expect(heads[0].textContent).toContain('movie')
+    expect(heads[1].textContent).toContain('Cartoon_Movies / Cartoon_TV')
+    expect(heads[1].textContent).toContain('1 个视频')
+    expect(heads[1].textContent).toContain('/medias/Cartoon')
+    expect(heads[1].textContent).toContain('movie / tv')
+    expect(document.body.textContent.indexOf('Anime_Movies / Movies'))
+      .toBeLessThan(document.body.textContent.indexOf('Cartoon_Movies / Cartoon_TV'))
+
+    // 组内行与顺序
+    const rows = Array.from(document.body.querySelectorAll('.vt-scan-table tbody tr'))
+    expect(rows).toHaveLength(3)
+    expect(rows[0].textContent).toContain('4K电影 (2024).mkv')
+    expect(rows[1].textContent).toContain('1080p电影.mp4')
+    expect(rows[2].textContent).toContain('动画示例.mkv')
+    expect(document.body.textContent).toContain('共扫描 12 个视频，匹配 3 个，探测失败 1 个')
     expect(document.body.textContent).toContain('查看无法读取的文件（1）')
 
-    // 全选 → 清空 → 再全选，添加按钮计数与禁用态随之变化
-    findButton('全选（2）').click()
+    // 全局全选/清空/已选计数
+    expect(document.body.textContent).toContain('已选 0 / 共 3')
+    findButton('全选（3）').click()
     await flushPromises()
+    expect(document.body.textContent).toContain('已选 3 / 共 3')
     findButton('清空选择').click()
     await flushPromises()
     expect(findButton('添加所选（0）到转码列表').disabled).toBe(true)
 
-    findButton('全选（2）').click()
+    findButton('全选（3）').click()
     await flushPromises()
-    const addButton = findButton('添加所选（2）到转码列表')
+    const addButton = findButton('添加所选（3）到转码列表')
     expect(addButton.disabled).toBe(false)
     addButton.click()
     await flushPromises()
@@ -646,6 +820,145 @@ describe('VideoTranscoder ScanDialog.vue', () => {
     // 添加后关闭弹窗
     const updates = view.emitted('update:modelValue')
     expect(updates[updates.length - 1][0]).toBe(false)
+  })
+
+  it('shows the group header even when only one group matches', async () => {
+    const single = {
+      ...completedScan(),
+      matched: 2,
+      rows: ROWS.filter(row => row.group_key === '/medias/Movies'),
+    }
+    const api = {
+      get: vi.fn(async url => {
+        if (url === 'plugin/VideoTranscoder/scan/roots') return SCAN_ROOTS
+        throw new Error(`unexpected GET ${url}`)
+      }),
+      post: vi.fn(async url => {
+        if (url === 'plugin/VideoTranscoder/scan/status') return { success: true, scan: single }
+        throw new Error(`unexpected POST ${url}`)
+      }),
+    }
+    const view = mountComponent(ScanDialog, { api, modelValue: false })
+    await view.setProps({ modelValue: true })
+    await flushPromises()
+    await flushPromises()
+
+    const heads = groupHeadNodes()
+    expect(heads).toHaveLength(1)
+    expect(heads[0].textContent).toContain('Anime_Movies / Movies')
+    expect(heads[0].textContent).toContain('2 个视频')
+    expect(document.body.querySelectorAll('.vt-scan-table tbody tr')).toHaveLength(2)
+    expect(document.body.textContent).toContain('已选 0 / 共 2')
+  })
+
+  it('selects rows per group and globally across groups', async () => {
+    const api = createCompletedApi()
+    const view = mountComponent(ScanDialog, { api, modelValue: false })
+    await view.setProps({ modelValue: true })
+    await flushPromises()
+    await flushPromises()
+
+    const heads = groupHeadNodes()
+    expect(heads).toHaveLength(2)
+    expect(findButton('添加所选（0）到转码列表').disabled).toBe(true)
+
+    // 组头全选只影响本组：第一组 2 条
+    const firstGroupCheckbox = heads[0].querySelector('input[type="checkbox"]')
+    expect(firstGroupCheckbox).toBeTruthy()
+    firstGroupCheckbox.click()
+    await flushPromises()
+    expect(findButton('添加所选（2）到转码列表')).toBeTruthy()
+    expect(document.body.textContent).toContain('已选 2 / 共 3')
+    expect(groupHeadNodes()[0].textContent).toContain('已选 2 / 2')
+    expect(groupHeadNodes()[1].textContent).toContain('已选 0 / 1')
+
+    // 第二组组头全选：跨组合计 3 条
+    groupHeadNodes()[1].querySelector('input[type="checkbox"]').click()
+    await flushPromises()
+    expect(findButton('添加所选（3）到转码列表')).toBeTruthy()
+    expect(document.body.textContent).toContain('已选 3 / 共 3')
+
+    // 取消第二组只清空该组，第一组保持选中
+    groupHeadNodes()[1].querySelector('input[type="checkbox"]').click()
+    await flushPromises()
+    expect(findButton('添加所选（2）到转码列表')).toBeTruthy()
+    expect(groupHeadNodes()[1].textContent).toContain('已选 0 / 1')
+
+    // 全局清空/全选
+    findButton('清空选择').click()
+    await flushPromises()
+    expect(findButton('添加所选（0）到转码列表').disabled).toBe(true)
+    findButton('全选（3）').click()
+    await flushPromises()
+    expect(findButton('添加所选（3）到转码列表').disabled).toBe(false)
+  })
+
+  it('falls back to a single ungrouped table for old scan snapshots', async () => {
+    const legacy = {
+      ...completedScan(),
+      roots: ['/medias/Movies'],
+      rows: ROWS.map(row => {
+        const copy = { ...row }
+        delete copy.group_key
+        delete copy.group_label
+        delete copy.group_path
+        delete copy.group_media_type
+        return copy
+      }),
+    }
+    const api = {
+      get: vi.fn(async url => {
+        if (url === 'plugin/VideoTranscoder/scan/roots') return SCAN_ROOTS
+        throw new Error(`unexpected GET ${url}`)
+      }),
+      post: vi.fn(async url => {
+        if (url === 'plugin/VideoTranscoder/scan/status') return { success: true, scan: legacy }
+        throw new Error(`unexpected POST ${url}`)
+      }),
+    }
+    const view = mountComponent(ScanDialog, { api, modelValue: false })
+    await view.setProps({ modelValue: true })
+    await flushPromises()
+    await flushPromises()
+
+    // 旧快照没有 group_* 字段：不渲染分组头，退回单表
+    expect(groupHeadNodes()).toHaveLength(0)
+    expect(document.body.querySelectorAll('.vt-scan-table')).toHaveLength(1)
+    expect(document.body.querySelectorAll('.vt-scan-table tbody tr')).toHaveLength(3)
+    expect(document.body.textContent).toContain('4K电影 (2024).mkv')
+    // 旧快照 roots 为字符串 path：按 path 兜底映射到同 path 的两个媒体库
+    expect(rootChips().filter(node => node.classList.contains('vt-root-chip--selected'))).toHaveLength(2)
+
+    findButton('全选（3）').click()
+    await flushPromises()
+    expect(findButton('添加所选（3）到转码列表').disabled).toBe(false)
+  })
+
+  it('handles old snapshots restoring before /scan/roots finishes loading', async () => {
+    const legacy = { ...completedScan(), roots: ['/medias/Movies'] }
+    const api = {
+      get: vi.fn(async url => {
+        if (url !== 'plugin/VideoTranscoder/scan/roots') throw new Error(`unexpected GET ${url}`)
+        // 让 /scan/roots 晚于 /scan/status 返回，模拟旧快照先恢复的竞态
+        await new Promise(resolve => setTimeout(resolve, 20))
+        return SCAN_ROOTS
+      }),
+      post: vi.fn(async url => {
+        if (url === 'plugin/VideoTranscoder/scan/status') return { success: true, scan: legacy }
+        throw new Error(`unexpected POST ${url}`)
+      }),
+    }
+    const view = mountComponent(ScanDialog, { api, modelValue: false })
+    await view.setProps({ modelValue: true })
+    await flushPromises()
+    await new Promise(resolve => setTimeout(resolve, 40))
+    await flushPromises()
+    await flushPromises()
+
+    // 旧快照按 path 兜底：目录加载完成后映射到同 path 的两个媒体库，且不残留临时 chip
+    expect(rootChips()).toHaveLength(6)
+    expect(rootChips().filter(node => node.classList.contains('vt-root-chip--selected'))).toHaveLength(2)
+    expect(document.body.textContent).toContain('已选 2')
   })
 
   it('shows the failed-probe panel even when nothing matched', async () => {
@@ -678,7 +991,7 @@ describe('VideoTranscoder ScanDialog.vue', () => {
 
   it('starts a scan with default filters that match all videos', async () => {
     const api = createScanApi({
-      startResponse: { success: true, scan_id: 'scan-default', message: '扫描已开始：2 个目录', scan: null },
+      startResponse: { success: true, scan_id: 'scan-default', message: '扫描已开始：6 个目录', scan: null },
     })
     const view = mountComponent(ScanDialog, { api, modelValue: false })
     await view.setProps({ modelValue: true })
@@ -691,6 +1004,7 @@ describe('VideoTranscoder ScanDialog.vue', () => {
     await flushPromises()
     const startCall = api.post.mock.calls.find(([url]) => url === 'plugin/VideoTranscoder/scan/start')
     expect(startCall).toBeTruthy()
+    expect(startCall[1].roots).toHaveLength(6)
     expect(startCall[1].filters).toEqual({
       min_resolution: 'any',
       max_resolution: 'any',

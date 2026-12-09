@@ -71,6 +71,15 @@ HDR_TONEMAP_CHAIN = [
     "format=yuv420p",
 ]
 
+# Matroska 可直接复制的字幕编码；其余文本字幕转 SRT，位图字幕不兼容时跳过。
+# 典型场景：MP4 的 mov_text 字幕无法复制进 MKV（muxer 报 "Subtitle codec 94213
+# is not supported"），必须显式转成 SRT 再封装。
+MKV_COPY_SUBTITLE_CODECS = frozenset({
+    "subrip", "srt", "ass", "ssa", "webvtt",
+    "hdmv_pgs_subtitle", "pgssub", "dvd_subtitle", "dvb_subtitle",
+})
+MKV_CONVERT_SUBTITLE_CODEC = "srt"
+
 
 @dataclass
 class EncodePlan:
@@ -95,6 +104,8 @@ class EncodePlan:
     subtitle_mode: str = "copy"  # copy / drop / none
     subtitle_codec: str = ""
     subtitle_indices: List[int] = field(default_factory=list)
+    # 与 subtitle_indices 一一对应的输出字幕编码（copy / srt），顺序即映射顺序
+    subtitle_codecs: List[str] = field(default_factory=list)
     map_attachments: bool = False
     color_args: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
@@ -143,6 +154,7 @@ class EncodePlan:
             "subtitle_mode": self.subtitle_mode,
             "subtitle_codec": self.subtitle_codec,
             "subtitle_indices": list(self.subtitle_indices),
+            "subtitle_codecs": list(self.subtitle_codecs),
             "attachments": self.map_attachments,
             "warnings": list(self.warnings),
             "fallback_reason": self.fallback_reason,
@@ -154,15 +166,19 @@ class EncodePlan:
         if self.copy_video:
             source = str(self.source_codec or "").strip()
             stream = f"复制原视频流（{source.upper()}）" if source else "复制原视频流"
-            return " / ".join([self.container.upper(), stream, f"{self.bit_depth}-bit"])
-        parts = [
-            self.container.upper(),
-            CODEC_LABELS.get(self.codec, self.codec),
-            self.encoder_label,
-            self.hw_decode_label,
-            f"{self.bit_depth}-bit",
-        ]
-        return " / ".join(parts)
+            text = " / ".join([self.container.upper(), stream, f"{self.bit_depth}-bit"])
+        else:
+            parts = [
+                self.container.upper(),
+                CODEC_LABELS.get(self.codec, self.codec),
+                self.encoder_label,
+                self.hw_decode_label,
+                f"{self.bit_depth}-bit",
+            ]
+            text = " / ".join(parts)
+        if MKV_CONVERT_SUBTITLE_CODEC in self.subtitle_codecs:
+            text += " / 字幕转 SRT"
+        return text
 
 
 def _unique_messages(items: Iterable[str]) -> List[str]:
@@ -388,19 +404,64 @@ def _audio_plan(
     return codec, "encode" if codec != "copy" else "copy", args, warnings
 
 
+def _count_codecs(codecs: Iterable[str]) -> List[Tuple[str, int]]:
+    """按出现顺序统计字幕编码条数，用于合并同类 warning。"""
+    counts: Dict[str, int] = {}
+    order: List[str] = []
+    for codec in codecs:
+        if codec not in counts:
+            counts[codec] = 0
+            order.append(codec)
+        counts[codec] += 1
+    return [(codec, counts[codec]) for codec in order]
+
+
 def _subtitle_plan(
     media: MediaInfo,
     options: JobOptions,
-) -> Tuple[str, str, List[int], bool, List[str]]:
-    """返回 ``(mode, codec, indices, map_attachments, warnings)``。"""
+) -> Tuple[str, str, List[int], List[str], bool, List[str]]:
+    """返回 ``(mode, codec, indices, codecs, map_attachments, warnings)``。
+
+    ``indices``/``codecs`` 一一对应，表示需要显式映射的字幕流绝对索引与输出编码
+    （``copy`` 或 ``srt``）；两者都为空时沿用 ``-map 0:s? -c:s copy`` 通配映射。
+    """
     warnings: List[str] = []
     if options.subtitle_mode == "drop":
-        return "drop", "", [], False, warnings
+        return "drop", "", [], [], False, warnings
     if not media.subtitles:
-        return "none", "", [], bool(options.container == "mkv" and media.attachments), warnings
+        return "none", "", [], [], bool(options.container == "mkv" and media.attachments), warnings
 
     if options.container == "mkv":
-        return "copy", "copy", [], bool(media.attachments), warnings
+        indices: List[int] = []
+        codecs: List[str] = []
+        converted: List[str] = []
+        skipped: List[str] = []
+        for item in media.subtitles:
+            codec = str(item.codec or "").strip().lower()
+            if codec in MKV_COPY_SUBTITLE_CODECS:
+                indices.append(item.index)
+                codecs.append("copy")
+            elif item.text_based:
+                # mov_text / ttml 等文本字幕 Matroska 不支持复制，显式转成 SRT
+                indices.append(item.index)
+                codecs.append(MKV_CONVERT_SUBTITLE_CODEC)
+                converted.append(codec or "未知编码")
+            else:
+                skipped.append(codec or "未知编码")
+        for codec, count in _count_codecs(converted):
+            extra = f"（共 {count} 条）" if count > 1 else ""
+            warnings.append(
+                f"检测到 {codec} 字幕不兼容 MKV 容器，已转换为 SRT 字幕{extra}"
+            )
+        for codec, count in _count_codecs(skipped):
+            warnings.append(f"MKV 容器不支持 {codec} 字幕，已跳过 {count} 条")
+        if not indices:
+            # 所有字幕都无法映射进 MKV，直接不输出字幕流
+            return "none", "", [], [], bool(media.attachments), warnings
+        if not converted and not skipped:
+            # 全部可直接复制：保持既有通配映射行为，减少无谓变化
+            return "copy", "copy", [], [], bool(media.attachments), warnings
+        return "copy", "copy", indices, codecs, bool(media.attachments), warnings
 
     # MP4：只保留文本字幕并转成 mov_text；位图字幕无法转换
     text_items = [item for item in media.subtitles if item.text_based]
@@ -411,10 +472,10 @@ def _subtitle_plan(
             "如需保留请改用 MKV 容器"
         )
     if not text_items:
-        return "none", "", [], False, warnings
+        return "none", "", [], [], False, warnings
     if any(str(item.codec).lower() == "ass" for item in text_items):
         warnings.append("ASS/SSA 字幕转换为 MP4 文本字幕时会丢失样式")
-    return "copy", "mov_text", [item.index for item in text_items], False, warnings
+    return "copy", "mov_text", [item.index for item in text_items], [], False, warnings
 
 
 def _copy_video_notes(media: MediaInfo, options: JobOptions) -> List[str]:
@@ -569,9 +630,14 @@ def build_plan(
 
     audio_codec, audio_mode, audio_args, audio_warnings = _audio_plan(media, options)
     warnings.extend(audio_warnings)
-    subtitle_mode, subtitle_codec, subtitle_indices, map_attachments, subtitle_warnings = _subtitle_plan(
-        media, options
-    )
+    (
+        subtitle_mode,
+        subtitle_codec,
+        subtitle_indices,
+        subtitle_codecs,
+        map_attachments,
+        subtitle_warnings,
+    ) = _subtitle_plan(media, options)
     warnings.extend(subtitle_warnings)
 
     return EncodePlan(
@@ -594,6 +660,7 @@ def build_plan(
         subtitle_mode=subtitle_mode,
         subtitle_codec=subtitle_codec,
         subtitle_indices=subtitle_indices,
+        subtitle_codecs=subtitle_codecs,
         map_attachments=map_attachments,
         color_args=color_args,
         warnings=_unique_messages(warnings),
@@ -679,7 +746,15 @@ def build_command(
         command.extend(plan.audio_args)
 
     if plan.subtitle_mode == "copy" and plan.container == "mkv":
-        command.extend(["-map", "0:s?", "-c:s", "copy"])
+        if plan.subtitle_indices and plan.subtitle_codecs:
+            # 逐流显式映射：字幕流在 MP4 等容器中的绝对索引不固定，必须按 index
+            # 映射；输出编码逐条指定（copy 原样复制，srt 表示转成 SRT 字幕）
+            for index in plan.subtitle_indices:
+                command.extend(["-map", f"0:{index}"])
+            for output_index, codec in enumerate(plan.subtitle_codecs):
+                command.extend([f"-c:s:{output_index}", codec])
+        else:
+            command.extend(["-map", "0:s?", "-c:s", "copy"])
     elif plan.subtitle_mode == "copy" and plan.subtitle_indices:
         for index in plan.subtitle_indices:
             command.extend(["-map", f"0:{index}"])

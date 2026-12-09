@@ -27,6 +27,7 @@ from media import AudioStream, MediaInfo, VideoStream  # noqa: E402
 from transcoder import (  # noqa: E402
     TranscodeManager,
     expected_frame_count,
+    format_ffmpeg_error,
     parse_number,
     parse_out_time,
     parse_speed,
@@ -44,6 +45,11 @@ def main():
     state = os.environ.get("FAKE_FFMPEG_STATE", "")
     fails = int(os.environ.get("FAKE_FFMPEG_FAILS", "0") or 0)
     sleep_seconds = float(os.environ.get("FAKE_FFMPEG_SLEEP", "0") or 0)
+    stderr_payload = os.environ.get("FAKE_FFMPEG_STDERR", "")
+    if stderr_payload:
+        sys.stderr.write(stderr_payload)
+        sys.stderr.flush()
+        return 1
     count = 0
     if state:
         try:
@@ -151,6 +157,59 @@ class ProgressParsingTest(unittest.TestCase):
         self.assertEqual(job["eta_seconds"], 45)
         self.assertEqual(state["progress"], "continue")
         manager.stop()
+
+
+class FfmpegErrorSummaryTest(unittest.TestCase):
+    """失败日志需要保留根因行，而不是只取最后几行连锁报错。"""
+
+    # 来自真实失败任务的报错链：根因在最前面，后面是 vf 线程连锁报错
+    ROOT_CAUSE = "[matroska @ 0x55b0] Subtitle codec 94213 is not supported."
+    CHAIN = [
+        "[out#0/matroska @ 0x55b0] Could not write header (incorrect codec parameters ?): Function not implemented",
+        "[vf#0:0 @ 0x55b0] Error sending frames to consumers: Function not implemented",
+        "[vf#0:0 @ 0x55b0] Task finished with error code: -38 (Function not implemented)",
+        "[vf#0:0 @ 0x55b0] Terminating thread with return code -38 (Function not implemented)",
+        "Nothing was written into output file, because at least one of its streams received no packets.",
+    ]
+
+    def test_root_cause_kept_when_cascading_errors_follow(self):
+        stderr = [self.ROOT_CAUSE] + self.CHAIN + ["Conversion failed!"]
+        # 旧实现只保留最后 4 行，根因行会被挤掉
+        self.assertNotIn(self.ROOT_CAUSE, " | ".join(stderr[-4:]))
+        text = format_ffmpeg_error(stderr, 1)
+        self.assertIn("Subtitle codec 94213 is not supported", text)
+        self.assertIn("可能是字幕编码与目标容器不兼容", text)
+        self.assertIn("mov_text", text)
+        # 同时保留最终失败点作为上下文
+        self.assertIn("Conversion failed!", text)
+
+    def test_fallback_to_last_lines_without_error_keywords(self):
+        lines = ["frame=1", "frame=2", "frame=3", "frame=4", "frame=5"]
+        text = format_ffmpeg_error(lines, 3)
+        self.assertEqual(text, " | ".join(lines[-4:]))
+
+    def test_duplicate_lines_are_deduped(self):
+        lines = ["Error: same failure"] * 8 + ["frame=1"]
+        text = format_ffmpeg_error(lines, 1)
+        self.assertEqual(text.count("Error: same failure"), 1)
+
+    def test_no_space_hint(self):
+        text = format_ffmpeg_error(
+            ["[out#0/matroska @ 0x1] Error writing trailer: No space left on device"], 1
+        )
+        self.assertIn("No space left", text)
+        self.assertIn("目标磁盘空间不足", text)
+
+    def test_nvenc_error_keeps_original_text(self):
+        text = format_ffmpeg_error(
+            ["[h264_nvenc @ 0x1] Cannot load libnvidia-encode.so.1"], 1
+        )
+        self.assertIn("Cannot load libnvidia-encode.so.1", text)
+        self.assertNotIn("字幕编码与目标容器不兼容", text)
+
+    def test_empty_stderr_keeps_exit_code(self):
+        self.assertEqual(format_ffmpeg_error([], 7), "ffmpeg 退出码 7")
+        self.assertEqual(format_ffmpeg_error(["", "  "], 9), "ffmpeg 退出码 9")
 
 
 class ManagerTest(unittest.TestCase):
@@ -270,6 +329,26 @@ class ManagerTest(unittest.TestCase):
         self.assertEqual(job["error"], "")
         self.assertTrue(manager.remove(job_id)["success"])
         self.assertEqual(manager.snapshot()["jobs"], [])
+
+    def test_failure_error_contains_root_cause(self):
+        """真实报错链（mov_text 字幕复制进 MKV）应把根因写进任务错误。"""
+        config = self.make_config(acceleration="cpu")
+        manager = self.make_manager(config)
+        stderr_text = "\n".join(
+            [FfmpegErrorSummaryTest.ROOT_CAUSE]
+            + FfmpegErrorSummaryTest.CHAIN
+            + ["Conversion failed!"]
+        ) + "\n"
+        with mock.patch.dict(os.environ, {"FAKE_FFMPEG_STDERR": stderr_text}):
+            result = manager.add_jobs([str(self.source)], {"container": "mkv", "codec": "h264"})
+            self.assertTrue(result["success"], result)
+            job = self.wait_status({"failed"}, timeout=20)
+        self.assertEqual(job["status"], "failed")
+        self.assertIn("Subtitle codec 94213 is not supported", job["error"])
+        self.assertIn("字幕编码与目标容器不兼容", job["error"])
+        history = job["attempt_history"]
+        self.assertTrue(history)
+        self.assertIn("Subtitle codec 94213 is not supported", history[-1]["error"])
 
     def test_cancel_running_job(self):
         config = self.make_config(acceleration="cpu")

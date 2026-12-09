@@ -46,94 +46,110 @@
   gap: 8px;
 }
 
-.vt-scan-dialog[data-v-3980a029] {
+.vt-scan-dialog[data-v-a0245104] {
   display: flex;
   flex-direction: column;
   max-height: 100%;
 }
-.vt-scan-body[data-v-3980a029] {
+.vt-scan-body[data-v-a0245104] {
   max-height: 68vh;
   overflow-y: auto;
 }
-.vt-scan-section[data-v-3980a029] {
+.vt-scan-section[data-v-a0245104] {
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
-.vt-section-head[data-v-3980a029] {
+.vt-section-head[data-v-a0245104] {
   align-items: center;
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
 }
-.vt-section-title[data-v-3980a029] {
+.vt-section-title[data-v-a0245104] {
   font-size: 0.95rem;
   font-weight: 600;
 }
-.vt-scan-roots[data-v-3980a029] {
+.vt-scan-roots[data-v-a0245104] {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
 }
-.vt-root-chip[data-v-3980a029] {
+.vt-root-chip[data-v-a0245104] {
   cursor: pointer;
   max-width: 100%;
 }
 
 /* 未选中的目录降低视觉权重，但仍可点击选中（不能用 VChip 的 model-value，那会隐藏 chip） */
-.vt-root-chip--idle[data-v-3980a029] {
+.vt-root-chip--idle[data-v-a0245104] {
   opacity: 0.72;
 }
-.vt-root-chip--selected[data-v-3980a029] {
+.vt-root-chip--selected[data-v-a0245104] {
   font-weight: 600;
 }
-.vt-preset-btn[data-v-3980a029] {
+.vt-preset-btn[data-v-a0245104] {
   text-transform: none;
 }
-.vt-scan-summary[data-v-3980a029] {
+.vt-scan-summary[data-v-a0245104] {
   align-items: center;
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
 }
-.vt-scan-progress[data-v-3980a029] {
+.vt-scan-progress[data-v-a0245104] {
   width: 100%;
 }
-.vt-result-head[data-v-3980a029] {
+.vt-result-head[data-v-a0245104] {
   align-items: center;
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
 }
-.vt-rows-loading[data-v-3980a029] {
+.vt-result-group[data-v-a0245104] {
+  display: flex;
+  flex-direction: column;
+  margin-top: 12px;
+}
+.vt-group-head[data-v-a0245104] {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 2px 2px 4px;
+}
+.vt-group-label[data-v-a0245104] {
+  font-size: 0.92rem;
+  font-weight: 600;
+}
+.vt-rows-loading[data-v-a0245104] {
   max-width: 220px;
 }
-.vt-table-wrap[data-v-3980a029] {
+.vt-table-wrap[data-v-a0245104] {
   border: 1px solid rgba(var(--v-theme-on-surface), 0.08);
   border-radius: 8px;
   overflow-x: auto;
 }
-.vt-scan-table th[data-v-3980a029] {
+.vt-scan-table th[data-v-a0245104] {
   font-size: 0.75rem;
   white-space: nowrap;
 }
-.vt-scan-table td[data-v-3980a029] {
+.vt-scan-table td[data-v-a0245104] {
   vertical-align: top;
 }
-.vt-path-cell[data-v-3980a029] {
+.vt-path-cell[data-v-a0245104] {
   max-width: 520px;
 }
-.vt-path[data-v-3980a029] {
+.vt-path[data-v-a0245104] {
   word-break: break-all;
 }
-.vt-scan-error[data-v-3980a029] {
+.vt-scan-error[data-v-a0245104] {
   border-bottom: 1px solid rgba(var(--v-theme-on-surface), 0.08);
   padding: 6px 0;
 }
-.vt-scan-error[data-v-3980a029]:last-child {
+.vt-scan-error[data-v-a0245104]:last-child {
   border-bottom: none;
 }
-.vt-scan-actions[data-v-3980a029] {
+.vt-scan-actions[data-v-a0245104] {
   gap: 8px;
 }
 

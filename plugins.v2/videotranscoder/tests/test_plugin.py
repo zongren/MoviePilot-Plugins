@@ -8,6 +8,7 @@ from __future__ import annotations
 import pathlib
 import sys
 import unittest
+from unittest import mock
 
 TESTS_DIR = pathlib.Path(__file__).resolve().parent
 PLUGIN_DIR = TESTS_DIR.parent
@@ -120,7 +121,8 @@ class FakeScanner:
 class MetadataTest(unittest.TestCase):
     def test_metadata(self):
         self.assertEqual(VideoTranscoder.plugin_name, "视频转码")
-        self.assertEqual(VideoTranscoder.plugin_version, "1.2.1")
+        # 版本号由 Lead 统一管理，这里只校验纯数字 MAJOR.MINOR.PATCH 格式
+        self.assertRegex(VideoTranscoder.plugin_version, r"^\d+\.\d+\.\d+$")
         self.assertEqual(VideoTranscoder.plugin_config_prefix, "videotranscoder_")
         self.assertTrue(VideoTranscoder.plugin_icon.endswith(".png"))
         self.assertEqual(VideoTranscoder.plugin_author, "zongren")
@@ -309,7 +311,51 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(result["limits"]["workers"], 4)
         # 无 MoviePilot 环境时回退到 allowed_roots
         if result["roots"]:
-            self.assertEqual(result["roots"][0]["source"], "allowed_roots")
+            root = result["roots"][0]
+            self.assertEqual(root["source"], "allowed_roots")
+            # v1.2.2 新增字段：key/priority/media_category/shared/aliases
+            for field in ("key", "priority", "media_category", "shared", "aliases"):
+                self.assertIn(field, root)
+            self.assertEqual(root["key"], f'{root["path"]}::{root["name"]}')
+            self.assertEqual(root["priority"], 999)
+            self.assertFalse(root["shared"])
+            self.assertEqual(root["aliases"], [])
+
+    def test_api_scan_roots_passes_through_detected_roots(self):
+        detected = [
+            {
+                "path": "/medias/Movies", "name": "Anime_Movies",
+                "media_type": "电影", "media_category": "Anime",
+                "key": "/medias/Movies::Anime_Movies", "priority": 2,
+                "storage": "local", "source": "library", "allowed": True,
+                "exists": True, "shared": True, "aliases": ["Movies"],
+            },
+            {
+                "path": "/medias/Movies", "name": "Movies",
+                "media_type": "电影", "media_category": "Movies",
+                "key": "/medias/Movies::Movies", "priority": 4,
+                "storage": "local", "source": "library", "allowed": True,
+                "exists": True, "shared": True, "aliases": ["Anime_Movies"],
+            },
+        ]
+        with mock.patch.object(
+            plugin_module, "detect_library_roots", return_value=(detected, ["提示"])
+        ):
+            result = self.plugin.api_scan_roots()
+        self.assertTrue(result["success"])
+        self.assertEqual(result["roots"], detected)
+        self.assertEqual(result["warnings"], ["提示"])
+
+    def test_api_scan_start_accepts_object_roots(self):
+        roots = [
+            {
+                "path": "/medias/Movies", "name": "Movies",
+                "media_type": "电影", "media_category": "Movies",
+            }
+        ]
+        result = self.plugin.api_scan_start({"roots": roots, "filters": {}})
+        self.assertTrue(result["success"])
+        self.assertIn(("start", roots, {}), self.scanner.calls)
 
     def test_api_scan_not_ready(self):
         plugin = VideoTranscoder()

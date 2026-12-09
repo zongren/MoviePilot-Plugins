@@ -31,7 +31,7 @@ import time
 import uuid
 from collections import deque
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 try:  # 作为插件包导入
     from .config import (
@@ -74,10 +74,63 @@ FINISHED_STATUSES = {"completed", "failed", "cancelled"}
 MAX_WORKERS = 4
 PROGRESS_SAVE_INTERVAL = 2.0
 PROGRESS_STALL_SECONDS = 1800.0
+# ffmpeg 失败时保留的 stderr 行数：真实根因往往在前面，后面是 vf 线程等连锁报错
+STDERR_MAX_LINES = 200
+STDERR_ERROR_LINES = 6
+STDERR_CONTEXT_LINES = 2
+# 用于从 stderr 中挑选“根因”行的关键词（大小写不敏感）
+FFMPEG_ERROR_PATTERN = re.compile(
+    r"error|invalid|could not|not supported|unsupported|failed|no space|"
+    r"permission denied|unable|does not support|unknown encoder|not implemented",
+    re.IGNORECASE,
+)
 
 
 def _now() -> float:
     return time.time()
+
+
+def _dedupe_text_lines(lines: Iterable[Any]) -> List[str]:
+    """去掉空行与重复行，保持原顺序。"""
+    result: List[str] = []
+    seen: set = set()
+    for line in lines:
+        text = str(line or "").strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        result.append(text)
+    return result
+
+
+def format_ffmpeg_error(stderr_lines: Iterable[Any], returncode: int) -> str:
+    """把 ffmpeg 的 stderr 汇总成可诊断的错误文本。
+
+    ffmpeg 的根因（例如字幕编码不被目标容器支持）通常出现在前面，后面跟着
+    vf 线程的连锁报错；只截取最后几行会把根因挤掉，用户只能看到无意义的
+    "Function not implemented"。这里按关键词优先保留错误行，并追加常见根因提示。
+    """
+    lines = _dedupe_text_lines(stderr_lines)
+    matched = [line for line in lines if FFMPEG_ERROR_PATTERN.search(line)]
+    if matched:
+        selected = matched[-STDERR_ERROR_LINES:]
+        # 补充最近几行上下文，便于看到最终失败点
+        for line in lines[-STDERR_CONTEXT_LINES:]:
+            if line not in selected:
+                selected.append(line)
+    else:
+        selected = lines[-4:]
+    text = " | ".join(selected) if selected else f"ffmpeg 退出码 {returncode}"
+
+    hints: List[str] = []
+    lowered = text.lower()
+    if "subtitle" in lowered and ("not supported" in lowered or "not implemented" in lowered):
+        hints.append("可能是字幕编码与目标容器不兼容（例如 MP4 的 mov_text 字幕复制到 MKV）")
+    if "no space left" in lowered:
+        hints.append("目标磁盘空间不足")
+    if hints:
+        text = text + "；" + "；".join(hints)
+    return text
 
 
 def _safe_text(value: Any, limit: int = 2000) -> str:
@@ -1037,7 +1090,7 @@ class TranscodeManager:
         except OSError as err:
             return False, f"启动 ffmpeg 失败：{err}", {}
 
-        stderr_lines: deque = deque(maxlen=60)
+        stderr_lines: deque = deque(maxlen=STDERR_MAX_LINES)
         stats: Dict[str, Any] = {}
 
         def read_stderr() -> None:
@@ -1088,8 +1141,7 @@ class TranscodeManager:
 
         error_text = ""
         if returncode != 0:
-            lines = [line for line in stderr_lines if line.strip()]
-            error_text = _safe_text(" | ".join(lines[-4:]) or f"ffmpeg 退出码 {returncode}")
+            error_text = _safe_text(format_ffmpeg_error(list(stderr_lines), returncode))
         return returncode == 0, error_text, stats
 
     @staticmethod

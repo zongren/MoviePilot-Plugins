@@ -517,7 +517,7 @@ def _text_value(value: Any) -> str:
     return str(value)
 
 
-def _library_entries() -> Tuple[List[Dict[str, str]], List[str]]:
+def _library_entries() -> Tuple[List[Dict[str, Any]], List[str]]:
     """尝试读取 MoviePilot 的媒体库目录；返回 (目录条目, warnings)。"""
     warnings: List[str] = []
     for module_name in LIBRARY_DIRECTORY_MODULES:
@@ -552,14 +552,16 @@ def _library_entries() -> Tuple[List[Dict[str, str]], List[str]]:
             warnings.append(f"读取媒体库目录失败（{method_name}）：{_safe_text(err)}")
             continue
 
-        entries: List[Dict[str, str]] = []
+        entries: List[Dict[str, Any]] = []
         for item in items:
             path = os.path.normpath(
                 os.path.expanduser(_text_value(_entry_field(item, "library_path")).strip())
             )
             if not path or path == ".":
                 continue
-            storage = _text_value(_entry_field(item, "library_storage")).strip().lower()
+            storage = _text_value(
+                _entry_field(item, "library_storage") or _entry_field(item, "storage")
+            ).strip().lower()
             if not local_only and storage not in {"", "local"}:
                 # 远端存储（例如 SMB）不参与本机扫描
                 continue
@@ -573,6 +575,10 @@ def _library_entries() -> Tuple[List[Dict[str, str]], List[str]]:
                     "path": path,
                     "name": _text_value(_entry_field(item, "name")).strip(),
                     "media_type": media_type,
+                    "media_category": _text_value(
+                        _entry_field(item, "media_category")
+                    ).strip(),
+                    "priority": _int(_entry_field(item, "priority"), 999),
                     "storage": storage or ("local" if local_only else ""),
                 }
             )
@@ -609,24 +615,48 @@ def _path_allowed(config: Any, path: str, allowed_roots: List[str]) -> bool:
         return False
 
 
+def _normalize_root_path(path: Any) -> str:
+    """把路径规整成绝对路径文本（去空白、展开 ~、normpath、无尾斜杠）。"""
+    text = str(path or "").strip()
+    if not text:
+        return ""
+    return os.path.normpath(os.path.expanduser(text))
+
+
+def _root_key(path: str, name: str) -> str:
+    """root 的唯一键：``path::name``；name 为空时直接用 path。"""
+    text = str(path or "").strip()
+    label = str(name or "").strip()
+    return f"{text}::{label}" if label else text
+
+
 def _root_entry(
     config: Any,
     path: str,
     name: str,
     media_type: str,
+    media_category: str,
     storage: str,
     source: str,
     allowed_roots: List[str],
+    priority: int = 999,
 ) -> Dict[str, Any]:
-    text = os.path.normpath(os.path.expanduser(str(path or "").strip())) if path else ""
+    """构造 /scan/roots 返回的目录条目（shared/aliases 在全部条目收集完后计算）。"""
+    text = _normalize_root_path(path)
+    label = str(name or "").strip()
     return {
         "path": text,
-        "name": str(name or ""),
-        "media_type": str(media_type or ""),
+        "name": label,
+        "media_type": str(media_type or "").strip(),
+        "media_category": str(media_category or "").strip(),
+        "key": _root_key(text, label),
+        "priority": _int(priority, 999),
         "storage": str(storage or ""),
         "source": source,
         "allowed": _path_allowed(config, text, allowed_roots),
         "exists": bool(text) and os.path.isdir(text),
+        "shared": False,
+        "aliases": [],
     }
 
 
@@ -635,7 +665,12 @@ def detect_library_roots(config: Any) -> Tuple[List[Dict[str, Any]], List[str]]:
 
     优先级：MoviePilot v3/v2 媒体库目录（source=library）→ ``config.scan_roots``
     （source=config）→ 两者都为空时回退 ``config.effective_allowed_roots``
-    （source=allowed_roots）。按 ``realpath`` 去重，保留先出现的来源。
+    （source=allowed_roots）。
+
+    媒体库条目**全部保留**（同一物理目录可以对应多个媒体库，例如 Anime_Movies
+    与 Movies 共用 /medias/Movies），只去掉 path+name 完全相同的重复项；媒体库按
+    ``(priority, name)`` 排序。config/allowed 目录按 realpath 去重后追加在末尾。
+    同一路径的多个媒体库通过 ``shared``/``aliases`` 互相标记，供前端提示与分组。
     """
     warnings: List[str] = []
     roots: List[Dict[str, Any]] = []
@@ -649,41 +684,77 @@ def detect_library_roots(config: Any) -> Tuple[List[Dict[str, Any]], List[str]]:
         library_entries = []
         detect_error = _safe_text(err, 200)
 
-    # 媒体库按 name/path 排序，保证每次渲染顺序稳定
-    library_entries.sort(key=lambda item: (item.get("name") or "", item.get("path") or ""))
+    # 1) 媒体库：保留全部条目，只去掉 path+name 完全相同的重复项
+    library_roots: List[Dict[str, Any]] = []
+    seen_keys: Set[str] = set()
     for entry in library_entries:
+        root = _root_entry(
+            config,
+            entry.get("path", ""),
+            entry.get("name", ""),
+            entry.get("media_type", ""),
+            entry.get("media_category", ""),
+            entry.get("storage", ""),
+            "library",
+            allowed_roots,
+            entry.get("priority", 999),
+        )
+        if not root["path"] or root["key"] in seen_keys:
+            continue
+        seen_keys.add(root["key"])
+        library_roots.append(root)
+    library_roots.sort(
+        key=lambda item: (
+            _int(item.get("priority"), 999),
+            str(item.get("name") or ""),
+            str(item.get("path") or ""),
+        )
+    )
+    roots.extend(library_roots)
+
+    # 2) 用户手工配置的扫描根目录（与已有媒体库同路径的不再重复展示）
+    seen_reals: Set[str] = {
+        os.path.realpath(root["path"]) for root in roots if root.get("path")
+    }
+    for text in _text_list(getattr(config, "scan_roots", None)):
+        path = _normalize_root_path(text)
+        if not path:
+            continue
+        real = os.path.realpath(path)
+        if real in seen_reals:
+            continue
+        seen_reals.add(real)
         roots.append(
             _root_entry(
                 config,
-                entry.get("path", ""),
-                entry.get("name", ""),
-                entry.get("media_type", ""),
-                entry.get("storage", ""),
-                "library",
+                path,
+                os.path.basename(path),
+                "",
+                "",
+                "local",
+                "config",
                 allowed_roots,
             )
         )
 
-    # 用户手工配置的扫描根目录
-    for text in _text_list(getattr(config, "scan_roots", None)):
-        path = os.path.normpath(os.path.expanduser(text))
-        roots.append(
-            _root_entry(
-                config, path, os.path.basename(path), "", "local", "config", allowed_roots
-            )
-        )
-
-    # 媒体库与手工配置都为空时，回退到“允许的根目录”
+    # 3) 媒体库与手工配置都为空时，回退到“允许的根目录”
     if not roots:
         if allowed_roots:
             warnings.append(FALLBACK_ROOTS_WARNING)
             for text in allowed_roots:
-                path = os.path.normpath(os.path.expanduser(text))
+                path = _normalize_root_path(text)
+                if not path:
+                    continue
+                real = os.path.realpath(path)
+                if real in seen_reals:
+                    continue
+                seen_reals.add(real)
                 roots.append(
                     _root_entry(
                         config,
                         path,
                         os.path.basename(path),
+                        "",
                         "",
                         "local",
                         "allowed_roots",
@@ -698,23 +769,176 @@ def detect_library_roots(config: Any) -> Tuple[List[Dict[str, Any]], List[str]]:
     elif detect_error:
         warnings.append(f"检测 MoviePilot 媒体库目录失败：{detect_error}")
 
-    # 按 realpath 去重（保留先出现的来源）
-    deduped: List[Dict[str, Any]] = []
-    seen: Set[str] = set()
-    for entry in roots:
-        real = os.path.realpath(entry["path"]) if entry["path"] else ""
-        if not real or real in seen:
+    # 4) 计算同路径的 shared/aliases（同一物理目录被多个媒体库共用）
+    by_real: Dict[str, List[Dict[str, Any]]] = {}
+    for root in roots:
+        if not root.get("path"):
             continue
-        seen.add(real)
-        deduped.append(entry)
-    return deduped, warnings
+        by_real.setdefault(os.path.realpath(root["path"]), []).append(root)
+    for root in roots:
+        if not root.get("path"):
+            continue
+        peers = [
+            item
+            for item in by_real.get(os.path.realpath(root["path"]), [])
+            if item is not root
+        ]
+        root["shared"] = bool(peers)
+        own_name = str(root.get("name") or "").strip()
+        aliases: List[str] = []
+        for peer in peers:
+            name = str(peer.get("name") or "").strip()
+            if name and name != own_name and name not in aliases:
+                aliases.append(name)
+        root["aliases"] = aliases
+    return roots, warnings
+
+
+# ---------------------------------------------------------------------------
+# 扫描目录条目与结果分组
+# ---------------------------------------------------------------------------
+
+def _root_payload_items(roots: Any) -> List[Dict[str, Any]]:
+    """把 API 传入的 roots（字符串/对象混合）展开成原始条目列表。"""
+    if roots is None:
+        return []
+    if isinstance(roots, str):
+        items: List[Any] = list(normalize_path_list(roots))
+    elif isinstance(roots, (list, tuple, set)):
+        items = list(roots)
+    else:
+        items = [roots]
+    result: List[Dict[str, Any]] = []
+    for item in items:
+        if isinstance(item, str):
+            # 兼容旧调用：一个字符串里可能包含多行路径
+            texts = normalize_path_list(item)
+            if len(texts) > 1:
+                result.extend({"path": text} for text in texts)
+            else:
+                result.append({"path": item})
+        elif isinstance(item, dict) or hasattr(item, "path"):
+            result.append(
+                {
+                    "path": _entry_field(item, "path"),
+                    "name": _entry_field(item, "name"),
+                    "media_type": _entry_field(item, "media_type"),
+                    "media_category": _entry_field(item, "media_category"),
+                    "key": _entry_field(item, "key"),
+                }
+            )
+        else:
+            result.extend({"path": text} for text in normalize_path_list(str(item)))
+    return result
+
+
+def _contains_path(parent: str, child: str) -> bool:
+    """按完整路径段判断 child 是否位于 parent 内（realpath 兼容符号链接）。"""
+    parent_real = os.path.realpath(str(parent or ""))
+    child_real = os.path.realpath(str(child or ""))
+    if not parent_real or not child_real:
+        return False
+    if parent_real == child_real:
+        return True
+    try:
+        return os.path.commonpath([parent_real, child_real]) == parent_real
+    except ValueError:
+        return False
+
+
+def _match_root(path: str, roots: List[Dict[str, str]]) -> Optional[Dict[str, str]]:
+    """在选中 roots 中找包含该文件的“最具体”（最长路径）目录。"""
+    best: Optional[Dict[str, str]] = None
+    best_length = -1
+    for root in roots:
+        root_path = str(root.get("path") or "")
+        if not root_path or not _contains_path(root_path, path):
+            continue
+        length = len(os.path.realpath(root_path))
+        if length > best_length:
+            best = root
+            best_length = length
+    return best
+
+
+def _build_groups(
+    roots: List[Dict[str, str]],
+) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    """按选中 roots 的顺序生成分组元数据。
+
+    返回 ``(groups, path -> group 映射)``；同 path 的多个媒体库合并为一个分组，
+    显示名由它们的 name 去重后用 ``" / "`` 连接（name 全空时用 basename）。
+    """
+    groups: List[Dict[str, Any]] = []
+    by_path: Dict[str, Dict[str, Any]] = {}
+    media_types: Dict[str, List[str]] = {}
+    for root in roots:
+        path = str(root.get("path") or "")
+        if not path:
+            continue
+        group = by_path.get(path)
+        if group is None:
+            group = {
+                "key": path,
+                "label": "",
+                "path": path,
+                "media_type": "",
+                "names": [],
+            }
+            by_path[path] = group
+            media_types[path] = []
+            groups.append(group)
+        name = str(root.get("name") or "").strip()
+        if name and name not in group["names"]:
+            group["names"].append(name)
+        media_type = str(root.get("media_type") or "").strip()
+        if media_type and media_type not in media_types[path]:
+            media_types[path].append(media_type)
+    for group in groups:
+        names = group.get("names") or []
+        group["label"] = (
+            " / ".join(names)
+            if names
+            else (os.path.basename(group["path"]) or group["path"])
+        )
+        group["media_type"] = " / ".join(media_types.get(group["path"]) or [])
+    return groups, by_path
+
+
+def _fallback_group(path: str) -> Dict[str, Any]:
+    """匹配不到选中目录时的兜底分组（正常不会发生）。"""
+    text = _normalize_root_path(path)
+    label = os.path.basename(text) or text
+    return {
+        "key": text,
+        "label": label,
+        "path": text,
+        "media_type": "",
+        "names": [label] if label else [],
+    }
+
+
+def _group_fields(group: Dict[str, Any]) -> Dict[str, str]:
+    """把分组元数据转换成结果行上的 group_* 字段。"""
+    key = str(group.get("key") or group.get("path") or "")
+    label = str(group.get("label") or "").strip() or os.path.basename(key) or key
+    return {
+        "group_key": key,
+        "group_label": label,
+        "group_path": key,
+        "group_media_type": str(group.get("media_type") or "").strip(),
+    }
 
 
 # ---------------------------------------------------------------------------
 # 扫描结果行
 # ---------------------------------------------------------------------------
 
-def _summary_row(summary: MediaSummary, path: str) -> Dict[str, Any]:
+def _summary_row(
+    summary: MediaSummary,
+    path: str,
+    group: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """把媒体摘要转成前端表格行（字段顺序与契约一致）。"""
     source = str(path or getattr(summary, "path", "") or "")
     codec = normalize_codec(getattr(summary, "codec", ""))
@@ -729,6 +953,7 @@ def _summary_row(summary: MediaSummary, path: str) -> Dict[str, Any]:
         fps = float(fps_value) if fps_value is not None else None
     except (TypeError, ValueError):
         fps = None
+    group_fields = _group_fields(group or {})
     return {
         "path": source,
         "name": os.path.basename(source),
@@ -751,11 +976,12 @@ def _summary_row(summary: MediaSummary, path: str) -> Dict[str, Any]:
         "bit_depth": _int(getattr(summary, "bit_depth", 8), 8),
         "hdr": bool(getattr(summary, "hdr", False)),
         "container": str(getattr(summary, "container", "") or ""),
+        **group_fields,
     }
 
 
 def _row_sort_key(row: Dict[str, Any]) -> Tuple[int, int, str]:
-    """rows 排序：分辨率 rank 降序 → 码率降序 → 路径升序。"""
+    """分组内 rows 排序：分辨率 rank 降序 → 码率降序 → 路径升序。"""
     return (
         -RESOLUTION_RANKS.get(str(row.get("resolution_class") or "sd"), 0),
         -_int(row.get("bit_rate")),
@@ -886,12 +1112,14 @@ class MediaScanner:
         config = self._config()
         scan_id = uuid.uuid4().hex[:6]
         cancel_event = threading.Event()
+        groups, _ = _build_groups(valid_roots)
         state: Dict[str, Any] = {
             "id": scan_id,
             "status": "running",
             "phase": "collecting",
             "message": "正在收集视频文件",
-            "roots": list(valid_roots),
+            "roots": [dict(root) for root in valid_roots],
+            "groups": groups,
             "filters": scan_filters.to_dict(),
             "filters_text": scan_filters.describe(),
             "total": 0,
@@ -1054,8 +1282,20 @@ class MediaScanner:
 
     @staticmethod
     def _sort_rows_locked(state: Dict[str, Any]) -> None:
+        """按分组顺序（选中 roots 顺序）排序，组内保持原排序规则。"""
         rows = state.get("rows") or []
-        rows.sort(key=_row_sort_key)
+        group_order: Dict[str, int] = {}
+        for index, group in enumerate(state.get("groups") or []):
+            key = str(group.get("key") or "")
+            if key and key not in group_order:
+                group_order[key] = index
+        fallback = len(group_order)
+        rows.sort(
+            key=lambda row: (
+                group_order.get(str(row.get("group_key") or ""), fallback),
+                *_row_sort_key(row),
+            )
+        )
 
     def _snapshot_locked(self, include_rows: bool) -> Dict[str, Any]:
         state = self._state or {}
@@ -1077,6 +1317,16 @@ class MediaScanner:
         else:
             progress = 0.0
         data["progress"] = round(progress, 1)
+        # 分组统计数（前端也可从 rows 自行计算；这里给出便于直接展示）
+        group_counts: Dict[str, int] = {}
+        for row in state.get("rows") or []:
+            key = str(row.get("group_key") or "")
+            group_counts[key] = group_counts.get(key, 0) + 1
+        groups = data.get("groups")
+        if isinstance(groups, list):
+            for group in groups:
+                if isinstance(group, dict):
+                    group["count"] = group_counts.get(str(group.get("key") or ""), 0)
         if include_rows or status_value != "running":
             data["rows"] = copy.deepcopy(state.get("rows") or [])
         else:
@@ -1087,11 +1337,18 @@ class MediaScanner:
     # 内部：扫描目录准备
     # ------------------------------------------------------------------
     @staticmethod
-    def _prepare_roots(roots: Any, warnings: List[str]) -> List[str]:
-        valid: List[str] = []
-        for text in normalize_path_list(roots):
-            raw = str(text or "").strip()
+    def _prepare_roots(roots: Any, warnings: List[str]) -> List[Dict[str, str]]:
+        """把 API 传入的字符串/对象 roots 规范成去重后的目录条目列表。
+
+        条目字段：``path/name/media_type/media_category/key``；只去掉 path+name
+        完全相同的重复项，同 path 不同 name（多个媒体库共用目录）保留多条。
+        """
+        valid: List[Dict[str, str]] = []
+        seen: Set[Tuple[str, str]] = set()
+        for payload in _root_payload_items(roots):
+            raw = str(payload.get("path") or "").strip()
             if not raw:
+                warnings.append("跳过无效路径：路径为空")
                 continue
             path = os.path.expanduser(raw)
             if not os.path.isabs(path):
@@ -1099,15 +1356,33 @@ class MediaScanner:
                 continue
             path = os.path.normpath(path)
             if os.path.isdir(path):
-                valid.append(path)
+                pass
             elif os.path.isfile(path):
-                if is_video_file(os.path.basename(path)):
-                    valid.append(path)
-                else:
+                if not is_video_file(os.path.basename(path)):
                     warnings.append(f"跳过无效路径 {raw}：不是常见的视频文件")
+                    continue
             else:
                 warnings.append(f"跳过无效路径 {raw}：路径不存在")
-        return _dedupe_roots(valid)
+                continue
+            raw_name = payload.get("name")
+            name = os.path.basename(path) if raw_name is None else str(raw_name).strip()
+            media_type = str(payload.get("media_type") or "").strip()
+            media_category = str(payload.get("media_category") or "").strip()
+            dedupe_key = (path, name)
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+            key = str(payload.get("key") or "").strip() or _root_key(path, name)
+            valid.append(
+                {
+                    "path": path,
+                    "name": name,
+                    "media_type": media_type,
+                    "media_category": media_category,
+                    "key": key,
+                }
+            )
+        return valid
 
     # ------------------------------------------------------------------
     # 内部：线程主流程
@@ -1116,15 +1391,16 @@ class MediaScanner:
         self,
         scan_id: str,
         config: PluginConfig,
-        roots: List[str],
+        roots: List[Dict[str, str]],
         filters: ScanFilters,
         cancel_event: threading.Event,
     ) -> None:
         try:
-            candidates = self._collect(scan_id, config, roots, filters, cancel_event)
-            if candidates is None:
+            collected = self._collect(scan_id, config, roots, filters, cancel_event)
+            if collected is None:
                 self._finish(scan_id, "cancelled", "扫描已取消")
                 return
+            candidates, row_groups = collected
             if cancel_event.is_set():
                 self._finish(scan_id, "cancelled", "扫描已取消")
                 return
@@ -1136,7 +1412,9 @@ class MediaScanner:
                 current_path="",
             ):
                 return
-            self._probe_all(scan_id, config, candidates, filters, cancel_event)
+            self._probe_all(
+                scan_id, config, candidates, filters, cancel_event, row_groups
+            )
         except Exception as err:  # pragma: no cover - 防御性兜底
             self._log_message("error", f"媒体库扫描异常：{err}")
             self._finish(scan_id, "failed", f"扫描失败：{_safe_text(err, 200)}")
@@ -1145,27 +1423,36 @@ class MediaScanner:
         self,
         scan_id: str,
         config: PluginConfig,
-        roots: List[str],
+        roots: List[Dict[str, str]],
         filters: ScanFilters,
         cancel_event: threading.Event,
-    ) -> Optional[List[str]]:
-        """收集候选视频文件；取消或状态失效时返回 ``None``。"""
+    ) -> Optional[Tuple[List[str], Dict[str, Dict[str, Any]]]]:
+        """收集候选视频文件并分配所属分组；取消或状态失效时返回 ``None``。"""
         suffix = str(getattr(config, "filename_suffix", "") or "")
         keyword = filters.keyword.casefold() if filters.keyword else ""
+        # 实际遍历目录：按 realpath 去重 + 去掉嵌套（只走外层，避免重复扫描）
+        walk_roots = _dedupe_roots(
+            [str(root.get("path") or "") for root in roots if root.get("path")]
+        )
+        _groups, group_map = _build_groups(roots)
         candidates: List[str] = []
+        row_groups: Dict[str, Dict[str, Any]] = {}
         seen: Set[str] = set()
         truncated = False
 
-        for root in roots:
+        for walk_root in walk_roots:
             if not self._is_active(scan_id, cancel_event):
                 return None
-            if os.path.isfile(root):
+            if os.path.isfile(walk_root):
                 # 文件根目录：直接作为候选（后缀在路径校验阶段已确认）
-                files = (root,)
-            elif os.path.isdir(root):
-                files = iter_video_files(root, exclude_suffix=suffix)
+                files = (walk_root,)
+            elif os.path.isdir(walk_root):
+                files = iter_video_files(walk_root, exclude_suffix=suffix)
             else:
                 continue
+            fallback_group = group_map.get(_normalize_root_path(walk_root)) or _fallback_group(
+                walk_root
+            )
             for item in files:
                 if not self._is_active(scan_id, cancel_event):
                     return None
@@ -1179,6 +1466,10 @@ class MediaScanner:
                 if len(candidates) >= SCAN_MAX_FILES:
                     truncated = True
                     break
+                # 分组：选中 roots 中“最具体”（最长）的包含目录；找不到时用遍历目录
+                matched = _match_root(text, roots)
+                group = group_map.get(str(matched.get("path") or "")) if matched else None
+                row_groups[text] = group or fallback_group
                 candidates.append(text)
             if truncated:
                 break
@@ -1190,7 +1481,7 @@ class MediaScanner:
             )
             if not self._update(scan_id, truncated=True):
                 return None
-        return candidates
+        return candidates, row_groups
 
     def _probe_one(
         self, ffprobe_path: str, path: str, timeout: float
@@ -1231,8 +1522,10 @@ class MediaScanner:
         candidates: List[str],
         filters: ScanFilters,
         cancel_event: threading.Event,
+        row_groups: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> None:
         """并发探测候选文件并按筛选条件收集结果行。"""
+        row_groups = row_groups or {}
         ffprobe_path = str(getattr(config, "effective_ffprobe", "") or "ffprobe")
         probe_timeout = float(SCAN_PROBE_TIMEOUT)
         match_limit = int(SCAN_MAX_RESULTS)
@@ -1302,7 +1595,9 @@ class MediaScanner:
                                 )
                         elif filters.matches(summary):
                             state["matched"] = _int(state.get("matched")) + 1
-                            state.setdefault("rows", []).append(_summary_row(summary, path))
+                            state.setdefault("rows", []).append(
+                                _summary_row(summary, path, row_groups.get(path))
+                            )
                             if _int(state.get("matched")) >= match_limit:
                                 state["results_truncated"] = True
                                 results_truncated = True

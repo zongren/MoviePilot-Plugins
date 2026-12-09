@@ -41,12 +41,13 @@ from scanner import (  # noqa: E402
     resolution_rank,
 )
 
-# 契约要求的 rows 字段集合
+# 契约要求的 rows 字段集合（v1.2.2 起增加分组字段）
 ROW_FIELDS = {
     "path", "name", "directory", "width", "height", "resolution",
     "resolution_class", "resolution_label", "fps", "fps_text",
     "bit_rate", "bit_rate_text", "size", "size_text", "duration",
     "duration_text", "codec", "codec_label", "bit_depth", "hdr", "container",
+    "group_key", "group_label", "group_path", "group_media_type",
 }
 
 
@@ -173,6 +174,20 @@ class ScannerTestBase(unittest.TestCase):
         values = {"allowed_roots": [str(self.root)]}
         values.update(overrides)
         return PluginConfig.from_dict(values)
+
+    @staticmethod
+    def root_entry(path, name=None, media_type="", media_category=""):
+        """构造扫描状态里的 roots 对象（与 _prepare_roots 输出一致）。"""
+        text = os.path.normpath(str(path))
+        label = os.path.basename(text) if name is None else name
+        key = f"{text}::{label}" if label else text
+        return {
+            "path": text,
+            "name": label,
+            "media_type": media_type,
+            "media_category": media_category,
+            "key": key,
+        }
 
     def new_scanner(self, probe, workers=2, config=None) -> MediaScanner:
         instance = MediaScanner(
@@ -544,6 +559,173 @@ class DetectLibraryRootsTest(ScannerTestBase):
         self.assertEqual([item["source"] for item in roots], ["allowed_roots"])
         self.assertTrue(any("目录助手未初始化" in item for item in warnings))
 
+    # ------------------------------------------------------------------
+    # v1.2.2：同一物理目录对应多个媒体库时必须全部保留（契约 B1/B4-1）
+    # ------------------------------------------------------------------
+    def _six_library_entries(self):
+        """与真实 MoviePilot PostgreSQL 配置一致的 6 个媒体库（含两对共享路径）。"""
+        medias = self.root / "medias"
+        for sub in ("Cartoon", "Movies", "Anime", "TV"):
+            (medias / sub).mkdir(parents=True, exist_ok=True)
+        return [
+            {
+                "name": "Cartoon_Movies", "library_path": str(medias / "Cartoon") + "/",
+                "media_type": "电影", "media_category": "Cartoon",
+                "priority": 0, "library_storage": "local",
+            },
+            {
+                "name": "Cartoon_TV", "library_path": str(medias / "Cartoon") + "/",
+                "media_type": "电视剧", "media_category": "Cartoon",
+                "priority": 1, "library_storage": "local",
+            },
+            {
+                "name": "Anime_Movies", "library_path": str(medias / "Movies") + "/",
+                "media_type": "电影", "media_category": "Anime",
+                "priority": 2, "library_storage": "local",
+            },
+            {
+                "name": "Anime_TV", "library_path": str(medias / "Anime") + "/",
+                "media_type": "电视剧", "media_category": "Anime",
+                "priority": 3, "library_storage": "local",
+            },
+            {
+                "name": "Movies", "library_path": str(medias / "Movies") + "/",
+                "media_type": "电影", "media_category": "Movies",
+                "priority": 4, "library_storage": "local",
+            },
+            {
+                "name": "TV", "library_path": str(medias / "TV") + "/",
+                "media_type": "电视剧", "media_category": "TV",
+                "priority": 5, "library_storage": "local",
+            },
+        ]
+
+    @staticmethod
+    def _helper_from_entries(entries):
+        class DirectoryHelper:
+            def get_local_library_dirs(self):
+                return [types.SimpleNamespace(**item) for item in entries]
+
+        return DirectoryHelper
+
+    def test_six_libraries_keep_shared_paths(self):
+        entries = self._six_library_entries()
+        # 打乱输入顺序，验证按 priority 排序而不是按读取顺序
+        helper = self._helper_from_entries(list(reversed(entries)))
+        with patched_modules(moviepilot_modules(helper)):
+            roots, warnings = detect_library_roots(self.make_config())
+        self.assertEqual(warnings, [])
+        self.assertEqual(len(roots), 6)
+        self.assertEqual(
+            [item["name"] for item in roots],
+            [
+                "Cartoon_Movies", "Cartoon_TV", "Anime_Movies",
+                "Anime_TV", "Movies", "TV",
+            ],
+        )
+        # key 必须唯一（同 path 不同 name 的 key 不同）
+        self.assertEqual(len({item["key"] for item in roots}), 6)
+        by_name = {item["name"]: item for item in roots}
+        # 两对共享路径的媒体库都保留
+        self.assertEqual(
+            by_name["Cartoon_Movies"]["path"], by_name["Cartoon_TV"]["path"]
+        )
+        self.assertEqual(
+            by_name["Anime_Movies"]["path"], by_name["Movies"]["path"]
+        )
+        self.assertNotEqual(by_name["Cartoon_Movies"]["path"], by_name["Anime_TV"]["path"])
+        # shared / aliases 正确
+        self.assertTrue(by_name["Cartoon_Movies"]["shared"])
+        self.assertTrue(by_name["Cartoon_TV"]["shared"])
+        self.assertTrue(by_name["Anime_Movies"]["shared"])
+        self.assertTrue(by_name["Movies"]["shared"])
+        self.assertFalse(by_name["Anime_TV"]["shared"])
+        self.assertFalse(by_name["TV"]["shared"])
+        self.assertEqual(by_name["Cartoon_Movies"]["aliases"], ["Cartoon_TV"])
+        self.assertEqual(by_name["Cartoon_TV"]["aliases"], ["Cartoon_Movies"])
+        self.assertEqual(by_name["Anime_Movies"]["aliases"], ["Movies"])
+        self.assertEqual(by_name["Movies"]["aliases"], ["Anime_Movies"])
+        self.assertEqual(by_name["Anime_TV"]["aliases"], [])
+        self.assertEqual(by_name["TV"]["aliases"], [])
+        # 优先级 / 分类 / 媒体类型透传；path 无尾斜杠
+        self.assertEqual(by_name["Anime_Movies"]["priority"], 2)
+        self.assertEqual(by_name["Anime_Movies"]["media_category"], "Anime")
+        self.assertEqual(by_name["Cartoon_TV"]["media_type"], "电视剧")
+        for item in roots:
+            self.assertFalse(item["path"].endswith("/"))
+            self.assertTrue(item["exists"])
+
+    def test_library_sorted_by_priority_then_name(self):
+        medias = self.root / "medias"
+        entries = []
+        for index, (name, priority) in enumerate(
+            [("Zulu", 5), ("Alpha", 2), ("Bravo", 2), ("Delta", 0)]
+        ):
+            path = medias / f"lib{index}"
+            path.mkdir(parents=True)
+            entries.append(
+                {
+                    "name": name, "library_path": str(path),
+                    "media_type": "电影", "media_category": "", "priority": priority,
+                    "library_storage": "local",
+                }
+            )
+        helper = self._helper_from_entries(entries)
+        with patched_modules(moviepilot_modules(helper)):
+            roots, _ = detect_library_roots(self.make_config())
+        self.assertEqual(
+            [item["name"] for item in roots],
+            ["Delta", "Alpha", "Bravo", "Zulu"],
+        )
+        self.assertEqual([item["priority"] for item in roots], [0, 2, 2, 5])
+
+    def test_exact_duplicate_library_entries_removed(self):
+        movies = self.root / "Movies"
+        movies.mkdir()
+        entries = [
+            {
+                "name": "Movies", "library_path": str(movies),
+                "media_type": "电影", "media_category": "Movies",
+                "priority": 1, "library_storage": "local",
+            },
+            {
+                # path+name 完全相同：应去掉
+                "name": "Movies", "library_path": str(movies) + "/",
+                "media_type": "电影", "media_category": "Movies",
+                "priority": 1, "library_storage": "local",
+            },
+            {
+                # 同 path 不同 name：必须保留
+                "name": "Anime_Movies", "library_path": str(movies),
+                "media_type": "电影", "media_category": "Anime",
+                "priority": 0, "library_storage": "local",
+            },
+        ]
+        helper = self._helper_from_entries(entries)
+        with patched_modules(moviepilot_modules(helper)):
+            roots, _ = detect_library_roots(self.make_config())
+        self.assertEqual([item["name"] for item in roots], ["Anime_Movies", "Movies"])
+        self.assertEqual(len({item["key"] for item in roots}), 2)
+        self.assertTrue(all(item["shared"] for item in roots))
+
+    def test_config_roots_skipped_when_same_realpath_as_library(self):
+        movies = self.root / "Movies"
+        movies.mkdir()
+        helper = self._helper_from_entries(
+            [
+                {
+                    "name": "Movies", "library_path": str(movies),
+                    "media_type": "电影", "media_category": "Movies",
+                    "priority": 1, "library_storage": "local",
+                }
+            ]
+        )
+        config = self.make_config(scan_roots=[str(movies), str(movies)])
+        with patched_modules(moviepilot_modules(helper)):
+            roots, _ = detect_library_roots(config)
+        self.assertEqual(len(roots), 1)
+        self.assertEqual(roots[0]["source"], "library")
+
 
 # ---------------------------------------------------------------------------
 # 扫描器
@@ -572,7 +754,20 @@ class MediaScannerTest(ScannerTestBase):
         self.assertEqual(finished["matched"], 2)
         self.assertEqual(finished["failed"], 0)
         self.assertEqual(finished["progress"], 100.0)
-        self.assertEqual(finished["roots"], [str(self.root)])
+        self.assertEqual(finished["roots"], [self.root_entry(self.root)])
+        self.assertEqual(
+            finished["groups"],
+            [
+                {
+                    "key": str(self.root),
+                    "label": self.root.name,
+                    "path": str(self.root),
+                    "media_type": "",
+                    "names": [self.root.name],
+                    "count": 2,
+                }
+            ],
+        )
         self.assertEqual(finished["filters"], ScanFilters().to_dict())
         self.assertEqual(finished["filters_text"], "不限")
         self.assertFalse(finished["truncated"])
@@ -617,6 +812,11 @@ class MediaScannerTest(ScannerTestBase):
         self.assertTrue(first["hdr"])
         self.assertEqual(first["directory"], str(self.root))
         self.assertEqual(first["bit_depth"], 8)
+        # 分组字段：所有结果都属于当前唯一选中目录
+        self.assertEqual(first["group_key"], str(self.root))
+        self.assertEqual(first["group_path"], str(self.root))
+        self.assertEqual(first["group_label"], self.root.name)
+        self.assertEqual(first["group_media_type"], "")
         # 排序：rank 降序 → bit_rate 降序 → path 升序
         ranks = [RESOLUTION_RANKS[row["resolution_class"]] for row in rows]
         self.assertEqual(ranks, sorted(ranks, reverse=True))
@@ -673,17 +873,54 @@ class MediaScannerTest(ScannerTestBase):
         instance = self.new_scanner(probe)
         finished = self.start_and_wait(instance, [str(path)])
         self.assertEqual(finished["total"], 1)
-        self.assertEqual(finished["rows"][0]["path"], str(path))
+        self.assertEqual(finished["roots"], [self.root_entry(path)])
+        row = finished["rows"][0]
+        self.assertEqual(row["path"], str(path))
+        self.assertEqual(row["group_key"], str(path))
+        self.assertEqual(row["group_label"], path.name)
+        self.assertEqual(finished["groups"][0]["key"], str(path))
+        self.assertEqual(finished["groups"][0]["count"], 1)
 
-    def test_nested_roots_keep_outer(self):
+    def test_nested_roots_group_by_most_specific(self):
         outer = self.root / "library"
         inner = outer / "TV"
-        self.write_videos("episode.mkv", "movie.mkv", directory=inner)
-        probe = FakeProbe(media={"episode.mkv": make_summary(), "movie.mkv": make_summary()})
+        self.write_videos("episode.mkv", directory=inner)
+        self.write_videos("direct.mkv", directory=outer)
+        probe = FakeProbe(
+            media={
+                "episode.mkv": make_summary(width=3840, height=2160, bit_rate=20_000_000),
+                "direct.mkv": make_summary(width=1920, height=1080, bit_rate=5_000_000),
+            }
+        )
         instance = self.new_scanner(probe)
-        finished = self.start_and_wait(instance, [str(inner), str(outer)])
-        self.assertEqual(finished["roots"], [str(outer)])
+        # 先选内层再选外层：snapshot 保留两条 roots 供前端恢复选择，
+        # 但实际只遍历外层一次（避免重复扫描）。
+        with mock.patch.object(
+            scanner, "iter_video_files", wraps=scanner.iter_video_files
+        ) as walk:
+            finished = self.start_and_wait(instance, [str(inner), str(outer)])
+        self.assertEqual(
+            [item["path"] for item in finished["roots"]], [str(inner), str(outer)]
+        )
+        self.assertEqual(walk.call_count, 1)
+        self.assertEqual(walk.call_args[0][0], str(outer))
         self.assertEqual(finished["total"], 2)
+        self.assertEqual(len(probe.calls), 2)
+        # 分组顺序 = 选中 roots 顺序（内层在前）；文件归属最具体的 root
+        self.assertEqual(
+            [group["key"] for group in finished["groups"]],
+            [str(inner), str(outer)],
+        )
+        self.assertEqual(
+            [row["name"] for row in finished["rows"]],
+            ["episode.mkv", "direct.mkv"],
+        )
+        self.assertEqual(finished["rows"][0]["group_key"], str(inner))
+        self.assertEqual(finished["rows"][0]["group_label"], "TV")
+        self.assertEqual(finished["rows"][1]["group_key"], str(outer))
+        self.assertEqual(
+            [group["count"] for group in finished["groups"]], [1, 1]
+        )
 
     def test_invalid_roots(self):
         notes = self.write_videos("notes.txt")[0]
@@ -700,6 +937,10 @@ class MediaScannerTest(ScannerTestBase):
         self.assertIn("不是常见的视频文件", result["message"])
         # 空目录列表直接失败
         self.assertFalse(instance.start([])["success"])
+        # 对象 roots 缺少 path 时同样给出 warning
+        missing_path = instance.start([{"name": "无路径"}])
+        self.assertFalse(missing_path["success"])
+        self.assertIn("路径为空", missing_path["message"])
 
     def test_status_and_cancel_lifecycle(self):
         self.write_videos("a.mkv")
@@ -886,12 +1127,167 @@ class MediaScannerTest(ScannerTestBase):
         instance = self.new_scanner(FakeProbe(media={"a.mkv": make_summary()}))
         finished = self.start_and_wait(instance, [str(self.root)])
         expected = {
-            "id", "status", "status_text", "phase", "message", "roots", "filters",
-            "filters_text", "total", "scanned", "matched", "failed", "progress",
-            "truncated", "results_truncated", "cancel_requested", "started_at",
-            "finished_at", "elapsed", "current_path", "warnings", "errors", "rows",
+            "id", "status", "status_text", "phase", "message", "roots", "groups",
+            "filters", "filters_text", "total", "scanned", "matched", "failed",
+            "progress", "truncated", "results_truncated", "cancel_requested",
+            "started_at", "finished_at", "elapsed", "current_path", "warnings",
+            "errors", "rows",
         }
         self.assertEqual(set(finished), expected)
+
+
+# ---------------------------------------------------------------------------
+# 扫描目录对象与结果分组（v1.2.2 契约 B2/B3/B4-2~5）
+# ---------------------------------------------------------------------------
+
+class MediaScannerGroupsTest(ScannerTestBase):
+    def test_string_roots_become_objects(self):
+        movies = self.root / "Movies"
+        self.write_videos("a.mkv", directory=movies)
+        instance = self.new_scanner(FakeProbe(media={"a.mkv": make_summary()}))
+        finished = self.start_and_wait(instance, [str(movies)])
+        self.assertEqual(finished["roots"], [self.root_entry(movies)])
+        row = finished["rows"][0]
+        self.assertEqual(row["group_key"], str(movies))
+        self.assertEqual(row["group_label"], "Movies")
+
+    def test_object_roots_preserve_names_and_categories(self):
+        movies = self.root / "Movies"
+        self.write_videos("a.mkv", directory=movies)
+        instance = self.new_scanner(FakeProbe(media={"a.mkv": make_summary()}))
+        roots = [
+            {
+                "path": str(movies),
+                "name": "电影库",
+                "media_type": "电影",
+                "media_category": "Anime",
+            }
+        ]
+        finished = self.start_and_wait(instance, roots)
+        self.assertEqual(
+            finished["roots"],
+            [
+                {
+                    "path": str(movies),
+                    "name": "电影库",
+                    "media_type": "电影",
+                    "media_category": "Anime",
+                    "key": f"{movies}::电影库",
+                }
+            ],
+        )
+        row = finished["rows"][0]
+        self.assertEqual(row["group_label"], "电影库")
+        self.assertEqual(row["group_media_type"], "电影")
+        group = finished["groups"][0]
+        self.assertEqual(group["key"], str(movies))
+        self.assertEqual(group["names"], ["电影库"])
+        self.assertEqual(group["media_type"], "电影")
+        self.assertEqual(group["count"], 1)
+
+    def test_object_roots_without_name_fall_back_to_basename(self):
+        movies = self.root / "Movies"
+        self.write_videos("a.mkv", directory=movies)
+        instance = self.new_scanner(FakeProbe(media={"a.mkv": make_summary()}))
+        finished = self.start_and_wait(instance, [{"path": str(movies)}])
+        self.assertEqual(finished["roots"][0]["name"], "Movies")
+        self.assertEqual(finished["rows"][0]["group_label"], "Movies")
+
+    def test_same_path_roots_merged_into_one_group(self):
+        movies = self.root / "Movies"
+        self.write_videos("a.mkv", "b.mkv", directory=movies)
+        probe = FakeProbe(media={"a.mkv": make_summary(), "b.mkv": make_summary()})
+        instance = self.new_scanner(probe)
+        roots = [
+            {"path": str(movies), "name": "Anime_Movies", "media_type": "电影"},
+            {"path": str(movies), "name": "Movies", "media_type": "电影"},
+        ]
+        finished = self.start_and_wait(instance, roots)
+        # 同 path 的多个媒体库合并为一个分组：label = "A / B"
+        self.assertEqual(len(finished["groups"]), 1)
+        group = finished["groups"][0]
+        self.assertEqual(group["key"], str(movies))
+        self.assertEqual(group["label"], "Anime_Movies / Movies")
+        self.assertEqual(group["names"], ["Anime_Movies", "Movies"])
+        self.assertEqual(group["media_type"], "电影")
+        self.assertEqual(group["count"], 2)
+        # 行不重复：每个文件只出现一次且只探测一次
+        self.assertEqual(finished["total"], 2)
+        self.assertEqual(len(finished["rows"]), 2)
+        self.assertEqual(len(probe.calls), 2)
+        for row in finished["rows"]:
+            self.assertEqual(row["group_key"], str(movies))
+            self.assertEqual(row["group_label"], "Anime_Movies / Movies")
+            self.assertEqual(row["group_media_type"], "电影")
+
+    def test_multiple_root_groups_order_and_metadata(self):
+        movies = self.root / "Movies"
+        tv = self.root / "TV"
+        self.write_videos("movie-4k.mkv", "movie-1080.mkv", directory=movies)
+        self.write_videos("episode.mkv", directory=tv)
+        probe = FakeProbe(
+            media={
+                "movie-4k.mkv": make_summary(
+                    width=3840, height=2160, bit_rate=20_000_000
+                ),
+                "movie-1080.mkv": make_summary(
+                    width=1920, height=1080, bit_rate=5_000_000
+                ),
+                "episode.mkv": make_summary(
+                    width=3840, height=2160, bit_rate=30_000_000
+                ),
+            }
+        )
+        instance = self.new_scanner(probe)
+        roots = [
+            {"path": str(movies), "name": "电影", "media_type": "电影"},
+            {"path": str(tv), "name": "电视剧", "media_type": "电视剧"},
+        ]
+        finished = self.start_and_wait(instance, roots)
+        # 分组顺序 = 选中顺序（电影组在前），即使电视剧组的文件分辨率/码率更高
+        self.assertEqual(
+            [group["label"] for group in finished["groups"]], ["电影", "电视剧"]
+        )
+        self.assertEqual([group["count"] for group in finished["groups"]], [2, 1])
+        self.assertEqual(
+            [row["name"] for row in finished["rows"]],
+            ["movie-4k.mkv", "movie-1080.mkv", "episode.mkv"],
+        )
+        self.assertEqual(finished["rows"][0]["group_label"], "电影")
+        self.assertEqual(finished["rows"][2]["group_label"], "电视剧")
+        # 组内仍按 rank → bit_rate → path 排序
+        self.assertEqual(
+            [row["name"] for row in finished["rows"] if row["group_key"] == str(movies)],
+            ["movie-4k.mkv", "movie-1080.mkv"],
+        )
+
+    def test_groups_media_type_merge(self):
+        movies = self.root / "Movies"
+        self.write_videos("a.mkv", directory=movies)
+        instance = self.new_scanner(FakeProbe(media={"a.mkv": make_summary()}))
+        roots = [
+            {"path": str(movies), "name": "Movies", "media_type": "电影"},
+            {"path": str(movies), "name": "Anime_Movies", "media_type": "电影"},
+        ]
+        finished = self.start_and_wait(instance, roots)
+        self.assertEqual(len(finished["groups"]), 1)
+        self.assertEqual(finished["groups"][0]["media_type"], "电影")
+        self.assertEqual(
+            finished["groups"][0]["label"], "Movies / Anime_Movies"
+        )
+
+    def test_duplicate_object_roots_deduplicated(self):
+        movies = self.root / "Movies"
+        self.write_videos("a.mkv", directory=movies)
+        instance = self.new_scanner(FakeProbe(media={"a.mkv": make_summary()}))
+        roots = [
+            {"path": str(movies), "name": "Movies"},
+            {"path": str(movies) + "/", "name": "Movies"},
+        ]
+        finished = self.start_and_wait(instance, roots)
+        # path+name 完全相同的重复项只保留一条
+        self.assertEqual(len(finished["roots"]), 1)
+        self.assertEqual(finished["roots"][0]["name"], "Movies")
 
 
 # ---------------------------------------------------------------------------

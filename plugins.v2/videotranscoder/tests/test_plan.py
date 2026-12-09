@@ -6,7 +6,10 @@
 from __future__ import annotations
 
 import pathlib
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 
 PLUGIN_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -15,8 +18,10 @@ if str(PLUGIN_ROOT) not in sys.path:
 
 from config import JobOptions, PluginConfig  # noqa: E402
 from hardware import Capabilities, EncoderSupport  # noqa: E402
-from media import AudioStream, MediaInfo, SubtitleStream, VideoStream  # noqa: E402
+from media import AudioStream, MediaInfo, SubtitleStream, VideoStream, probe  # noqa: E402
 from plan import (  # noqa: E402
+    MKV_COPY_SUBTITLE_CODECS,
+    MKV_CONVERT_SUBTITLE_CODEC,
     PlanError,
     build_attempts,
     build_command,
@@ -279,6 +284,215 @@ class AudioSubtitleTest(unittest.TestCase):
         self.assertEqual(plan.audio_args, ["-an"])
         command = build_command(plan, media, base_options(), self.config, "/tmp/out.mkv")
         self.assertIn("-an", command)
+
+
+class MkvSubtitlePlanTest(unittest.TestCase):
+    """MKV 输出时按字幕编码决定复制/转 SRT/跳过（mov_text 回归）。"""
+
+    def setUp(self):
+        self.config = PluginConfig()
+        self.caps = fake_caps()
+
+    def build(self, media, **options):
+        options = base_options(**options)
+        plan = build_plan(media, options, self.config, self.caps)
+        command = build_command(plan, media, options, self.config, "/tmp/out.mkv")
+        return plan, command
+
+    @staticmethod
+    def mapped_streams(command):
+        return [command[index + 1] for index, token in enumerate(command) if token == "-map"]
+
+    @staticmethod
+    def subtitle_codec_args(command):
+        return [
+            (token, command[index + 1])
+            for index, token in enumerate(command[:-1])
+            if token.startswith("-c:s:")
+        ]
+
+    def test_constants(self):
+        # Matroska 可直接复制的字幕编码里不应包含 mov_text
+        self.assertNotIn("mov_text", MKV_COPY_SUBTITLE_CODECS)
+        self.assertNotIn("ttml", MKV_COPY_SUBTITLE_CODECS)
+        for codec in ("subrip", "ass", "webvtt", "hdmv_pgs_subtitle", "dvd_subtitle"):
+            self.assertIn(codec, MKV_COPY_SUBTITLE_CODECS)
+        self.assertEqual(MKV_CONVERT_SUBTITLE_CODEC, "srt")
+
+    def test_mkv_mov_text_converted_to_srt(self):
+        media = fake_media(
+            subtitles=[
+                SubtitleStream(index=4, codec="mov_text", text_based=True, language="zhs"),
+                SubtitleStream(index=5, codec="mov_text", text_based=True, language="zht"),
+                SubtitleStream(index=6, codec="mov_text", text_based=True, language="eng"),
+            ]
+        )
+        plan, command = self.build(media)
+        self.assertEqual(plan.subtitle_mode, "copy")
+        self.assertEqual(plan.subtitle_indices, [4, 5, 6])
+        self.assertEqual(plan.subtitle_codecs, ["srt", "srt", "srt"])
+        self.assertTrue(any("转换为 SRT" in warning for warning in plan.warnings))
+        # 方案预览/任务记录能看到字幕转换；to_dict 带上逐流编码
+        self.assertIn("字幕转 SRT", plan.summary())
+        self.assertEqual(plan.to_dict()["subtitle_codecs"], ["srt", "srt", "srt"])
+        # 显式逐流映射，绝不出现无脑复制的 -map 0:s? / -c:s copy
+        self.assertNotIn("0:s?", command)
+        self.assertNotIn("-c:s", command)
+        self.assertEqual(self.mapped_streams(command)[-3:], ["0:4", "0:5", "0:6"])
+        self.assertEqual(
+            self.subtitle_codec_args(command),
+            [("-c:s:0", "srt"), ("-c:s:1", "srt"), ("-c:s:2", "srt")],
+        )
+        self.assertEqual(command[-1], "/tmp/out.mkv")
+
+    def test_mkv_mixed_subtitles(self):
+        media = fake_media(
+            subtitles=[
+                SubtitleStream(index=2, codec="subrip", text_based=True, language="eng"),
+                SubtitleStream(index=5, codec="mov_text", text_based=True, language="zhs"),
+                SubtitleStream(index=7, codec="hdmv_pgs_subtitle", text_based=False, language="chi"),
+            ]
+        )
+        plan, command = self.build(media)
+        self.assertEqual(plan.subtitle_mode, "copy")
+        self.assertEqual(plan.subtitle_indices, [2, 5, 7])
+        self.assertEqual(plan.subtitle_codecs, ["copy", "srt", "copy"])
+        # 输出序号与映射顺序一致：srt 复制、mov_text 转 SRT、PGS 可复制
+        self.assertEqual(self.mapped_streams(command)[-3:], ["0:2", "0:5", "0:7"])
+        self.assertEqual(
+            self.subtitle_codec_args(command),
+            [("-c:s:0", "copy"), ("-c:s:1", "srt"), ("-c:s:2", "copy")],
+        )
+        self.assertTrue(any("转换为 SRT" in warning for warning in plan.warnings))
+        self.assertFalse(any("跳过" in warning for warning in plan.warnings))
+
+    def test_mkv_all_copyable_keeps_wildcard_copy(self):
+        media = fake_media(
+            subtitles=[
+                SubtitleStream(index=2, codec="subrip", text_based=True),
+                SubtitleStream(index=3, codec="hdmv_pgs_subtitle", text_based=False),
+                SubtitleStream(index=4, codec="ass", text_based=True),
+            ]
+        )
+        plan, command = self.build(media)
+        self.assertEqual(plan.subtitle_mode, "copy")
+        self.assertEqual(plan.subtitle_indices, [])
+        self.assertEqual(plan.subtitle_codecs, [])
+        self.assertFalse(any("转换为 SRT" in warning for warning in plan.warnings))
+        self.assertNotIn("字幕转 SRT", plan.summary())
+        self.assertIn("0:s?", command)
+        self.assertIn("-c:s", command)
+        self.assertEqual(command[command.index("-c:s") + 1], "copy")
+        self.assertNotIn("-c:s:0", command)
+
+    def test_mkv_incompatible_bitmap_subtitle_skipped(self):
+        media = fake_media(
+            subtitles=[SubtitleStream(index=3, codec="xsub", text_based=False)]
+        )
+        plan, command = self.build(media)
+        self.assertEqual(plan.subtitle_mode, "none")
+        self.assertEqual(plan.subtitle_indices, [])
+        self.assertEqual(plan.subtitle_codecs, [])
+        self.assertTrue(
+            any("MKV 容器不支持 xsub 字幕，已跳过 1 条" in warning for warning in plan.warnings)
+        )
+        self.assertNotIn("-c:s", command)
+        self.assertNotIn("0:s?", command)
+        self.assertNotIn("-sn", command)
+
+    def test_mkv_copyable_plus_skipped_bitmap(self):
+        media = fake_media(
+            subtitles=[
+                SubtitleStream(index=2, codec="subrip", text_based=True),
+                SubtitleStream(index=3, codec="xsub", text_based=False),
+            ]
+        )
+        plan, command = self.build(media)
+        self.assertEqual(plan.subtitle_mode, "copy")
+        self.assertEqual(plan.subtitle_indices, [2])
+        self.assertEqual(plan.subtitle_codecs, ["copy"])
+        self.assertTrue(any("已跳过 1 条" in warning for warning in plan.warnings))
+        self.assertEqual(self.mapped_streams(command)[-1], "0:2")
+        self.assertEqual(self.subtitle_codec_args(command), [("-c:s:0", "copy")])
+
+    def test_mp4_subtitle_behavior_unchanged(self):
+        media = fake_media(
+            subtitles=[
+                SubtitleStream(index=2, codec="subrip", text_based=True),
+                SubtitleStream(index=3, codec="hdmv_pgs_subtitle", text_based=False),
+            ]
+        )
+        options = base_options(container="mp4")
+        plan = build_plan(media, options, self.config, self.caps)
+        self.assertEqual(plan.subtitle_mode, "copy")
+        self.assertEqual(plan.subtitle_codec, "mov_text")
+        self.assertEqual(plan.subtitle_indices, [2])
+        self.assertEqual(plan.subtitle_codecs, [])
+        command = build_command(plan, media, options, self.config, "/tmp/out.mp4")
+        self.assertIn("mov_text", command)
+        self.assertNotIn("0:s?", command)
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "需要本机 ffmpeg/ffprobe")
+class RealFfmpegSubtitleTest(unittest.TestCase):
+    """真实 ffmpeg 端到端：mov_text 字幕的 MP4 转 MKV 不再失败。"""
+
+    def test_mov_text_mp4_to_mkv(self):
+        ffmpeg = shutil.which("ffmpeg")
+        ffprobe = shutil.which("ffprobe")
+        with tempfile.TemporaryDirectory(prefix="vt-plan-e2e-") as temp:
+            root = pathlib.Path(temp)
+            subtitle = root / "sub.srt"
+            subtitle.write_text("1\n00:00:00,000 --> 00:00:00,900\nHello VideoTranscoder\n")
+            source = root / "source.mp4"
+            generated = subprocess.run(
+                [
+                    ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "testsrc=duration=1:size=320x240:rate=10",
+                    "-i", str(subtitle),
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:s", "mov_text", "-t", "1", str(source),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(generated.returncode, 0, generated.stderr)
+
+            info, error = probe(ffprobe, str(source))
+            self.assertIsNotNone(info, error)
+            self.assertEqual([item.codec for item in info.subtitles], ["mov_text"])
+            self.assertTrue(info.subtitles[0].text_based)
+
+            config = PluginConfig.from_dict({"ffmpeg_path": ffmpeg, "ffprobe_path": ffprobe})
+            options = base_options(
+                container="mkv", codec="h264", acceleration="cpu", preset="veryfast"
+            )
+            plan = build_plan(info, options, config, fake_caps(cuda=False))
+            self.assertEqual(plan.subtitle_codecs, ["srt"])
+            output = root / "out.mkv"
+            command = build_command(plan, info, options, config, str(output))
+            converted = subprocess.run(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=180,
+            )
+            self.assertEqual(converted.returncode, 0, converted.stderr)
+            probed = subprocess.run(
+                [
+                    ffprobe, "-v", "error", "-select_streams", "s", "-show_entries",
+                    "stream=codec_name", "-of", "csv=p=0", str(output),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(probed.returncode, 0, probed.stderr)
+            self.assertIn("subrip", probed.stdout)
 
 
 class FilterCommandTest(unittest.TestCase):
