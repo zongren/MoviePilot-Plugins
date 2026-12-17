@@ -258,8 +258,8 @@ class JobOptions:
     hw_decode: str = "auto"
     output_mode: str = "sibling"
     output_dir: str = ""
-    filename_suffix: str = ".transcoded"
-    remove_source: bool = False
+    filename_suffix: str = ""
+    remove_source: bool = True
     overwrite_existing: bool = False
 
     # ------------------------------------------------------------------
@@ -472,8 +472,8 @@ class PluginConfig:
     # 输出
     output_mode: str = "sibling"
     output_dir: str = ""
-    filename_suffix: str = ".transcoded"
-    remove_source: bool = False
+    filename_suffix: str = ""
+    remove_source: bool = True
     overwrite_existing: bool = False
 
     # 队列与安全
@@ -524,8 +524,8 @@ class PluginConfig:
             default_hdr=_as_choice(data.get("default_hdr"), HDR_MODES, "keep"),
             output_mode=_as_choice(data.get("output_mode"), OUTPUT_MODES, "sibling"),
             output_dir=_as_text(data.get("output_dir")),
-            filename_suffix=sanitize_suffix(data.get("filename_suffix", ".transcoded")),
-            remove_source=_as_bool(data.get("remove_source"), False),
+            filename_suffix=sanitize_suffix(data.get("filename_suffix", "")),
+            remove_source=_as_bool(data.get("remove_source"), True),
             overwrite_existing=_as_bool(data.get("overwrite_existing"), False),
             keep_history=_as_int(data.get("keep_history"), 100, 10, 1000),
             allowed_roots=_as_str_list(data.get("allowed_roots")) or ["/medias"],

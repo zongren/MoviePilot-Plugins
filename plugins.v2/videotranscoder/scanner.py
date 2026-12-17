@@ -934,6 +934,14 @@ def _group_fields(group: Dict[str, Any]) -> Dict[str, str]:
 # 扫描结果行
 # ---------------------------------------------------------------------------
 
+def _file_modify_time(path: str) -> int:
+    """返回文件修改时间（unix 秒）；stat 失败时回退 0。"""
+    try:
+        return int(os.stat(path).st_mtime)
+    except (OSError, ValueError):
+        return 0
+
+
 def _summary_row(
     summary: MediaSummary,
     path: str,
@@ -946,6 +954,7 @@ def _summary_row(
     height = _int(getattr(summary, "height", 0))
     bit_rate = _int(getattr(summary, "bit_rate", 0))
     size = _int(getattr(summary, "size", 0))
+    modify_time = _file_modify_time(source)
     duration = _float(getattr(summary, "duration", 0))
     category = resolution_class(width, height)
     fps_value = getattr(summary, "fps", None)
@@ -969,6 +978,7 @@ def _summary_row(
         "bit_rate_text": format_bitrate(bit_rate),
         "size": size,
         "size_text": format_size(size),
+        "modify_time": modify_time,
         "duration": round(duration, 3),
         "duration_text": format_duration(duration),
         "codec": codec,

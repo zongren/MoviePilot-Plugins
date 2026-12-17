@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
 import sys
 import unittest
@@ -84,6 +85,22 @@ class FakeManager:
     def remove(self, job_id):
         self.calls.append(("remove", job_id))
         return {"success": True}
+
+    def cancel_many(self, job_ids):
+        self.calls.append(("cancel_many", list(job_ids)))
+        return {"success": True, "cancelled": len(job_ids)}
+
+    def cancel_all(self):
+        self.calls.append(("cancel_all",))
+        return {"success": True, "cancelled": 2}
+
+    def remove_many(self, job_ids):
+        self.calls.append(("remove_many", list(job_ids)))
+        return {"success": True, "removed": len(job_ids)}
+
+    def remove_all(self):
+        self.calls.append(("remove_all",))
+        return {"success": True, "removed": 2}
 
     def clear_finished(self):
         self.calls.append(("clear",))
@@ -167,6 +184,7 @@ class FormTest(unittest.TestCase):
             "default_subtitle_mode",
             "output_mode",
             "output_dir",
+            "filename_suffix",
             "allowed_roots",
             "scan_roots",
             "remove_source",
@@ -178,7 +196,9 @@ class FormTest(unittest.TestCase):
         self.assertEqual(model["default_codec"], "hevc")
         self.assertEqual(model["default_container"], "mkv")
         self.assertEqual(model["default_video_mode"], "encode")
-        self.assertFalse(model["remove_source"])
+        # 默认：空后缀 + 成功后删除源文件 = 原地替换
+        self.assertEqual(model["filename_suffix"], "")
+        self.assertTrue(model["remove_source"])
         self.assertEqual(model["allowed_roots"], ["/medias"])
 
         scan_roots_input = find_form_node(form, "scan_roots")
@@ -199,6 +219,20 @@ class FormTest(unittest.TestCase):
         values = {item["value"] for item in acceleration_select["props"]["items"]}
         self.assertEqual(values, {"auto", "nvenc", "cpu"})
 
+        suffix_input = find_form_node(form, "filename_suffix")
+        self.assertIsNotNone(suffix_input)
+        self.assertIn("原地替换", suffix_input["props"]["placeholder"])
+        self.assertIn("原地替换", suffix_input["props"]["hint"])
+        self.assertIn("成功", suffix_input["props"]["hint"])
+        remove_source_switch = find_form_node(form, "remove_source")
+        self.assertIn("默认开启", remove_source_switch["props"]["hint"])
+        self.assertIn("原地替换", remove_source_switch["props"]["hint"])
+        self.assertNotIn("默认关闭", remove_source_switch["props"]["hint"])
+        form_text = json.dumps(form, ensure_ascii=False)
+        self.assertIn("默认行为是原地替换源文件", form_text)
+        self.assertIn("保留原片", form_text)
+        self.assertNotIn("建议先关闭该选项", form_text)
+
     def test_form_reflects_stored_config(self):
         plugin = VideoTranscoder()
         plugin._config = plugin_module.PluginConfig.from_dict(
@@ -206,14 +240,16 @@ class FormTest(unittest.TestCase):
                 "enabled": True,
                 "default_codec": "av1",
                 "default_video_mode": "copy",
-                "remove_source": True,
+                "filename_suffix": ".small",
+                "remove_source": False,
             }
         )
         _, model = plugin.get_form()
         self.assertTrue(model["enabled"])
         self.assertEqual(model["default_codec"], "av1")
         self.assertEqual(model["default_video_mode"], "copy")
-        self.assertTrue(model["remove_source"])
+        self.assertEqual(model["filename_suffix"], ".small")
+        self.assertFalse(model["remove_source"])
 
 
 class ApiTest(unittest.TestCase):
@@ -237,6 +273,8 @@ class ApiTest(unittest.TestCase):
                 "/job/cancel",
                 "/job/retry",
                 "/job/remove",
+                "/jobs/cancel",
+                "/jobs/remove",
                 "/jobs/clear",
                 "/scan/roots",
                 "/scan/start",
@@ -246,6 +284,12 @@ class ApiTest(unittest.TestCase):
         )
         self.assertEqual(routes["/jobs"]["methods"], ["GET"])
         self.assertEqual(routes["/jobs/add"]["methods"], ["POST"])
+        self.assertEqual(routes["/jobs/cancel"]["methods"], ["POST"])
+        self.assertEqual(routes["/jobs/remove"]["methods"], ["POST"])
+        for path in ("/job/cancel", "/job/remove", "/jobs/cancel", "/jobs/remove", "/jobs/clear"):
+            self.assertEqual(routes[path]["methods"], ["POST"])
+            self.assertEqual(routes[path]["auth"], "bear")
+            self.assertTrue(routes[path]["summary"])
         self.assertEqual(routes["/capabilities"]["auth"], "bear")
         self.assertEqual(routes["/scan/roots"]["methods"], ["GET"])
         self.assertEqual(routes["/scan/start"]["methods"], ["POST"])
@@ -264,6 +308,10 @@ class ApiTest(unittest.TestCase):
         self.plugin.api_cancel_job({"job_id": "abc"})
         self.plugin.api_retry_job({"job_id": "abc"})
         self.plugin.api_remove_job({"job_id": "abc"})
+        self.plugin.api_cancel_jobs({"job_ids": ["job1", "job2"]})
+        self.plugin.api_cancel_jobs({"all": True})
+        self.plugin.api_remove_jobs({"job_ids": ["job1"]})
+        self.plugin.api_remove_jobs({"all": True})
         self.plugin.api_clear_jobs()
         self.assertIn(("capabilities", False), self.manager.calls)
         self.assertIn(("capabilities", True), self.manager.calls)
@@ -272,12 +320,83 @@ class ApiTest(unittest.TestCase):
         self.assertIn(("cancel", "abc"), self.manager.calls)
         self.assertIn(("retry", "abc"), self.manager.calls)
         self.assertIn(("remove", "abc"), self.manager.calls)
+        self.assertIn(("cancel_many", ["job1", "job2"]), self.manager.calls)
+        self.assertIn(("cancel_all",), self.manager.calls)
+        self.assertIn(("remove_many", ["job1"]), self.manager.calls)
+        self.assertIn(("remove_all",), self.manager.calls)
         self.assertIn(("clear",), self.manager.calls)
 
     def test_api_requires_job_id(self):
         self.assertEqual(self.plugin.api_cancel_job({})["success"], False)
         self.assertEqual(self.plugin.api_retry_job({})["success"], False)
         self.assertEqual(self.plugin.api_remove_job({})["success"], False)
+
+    def test_api_cancel_jobs_all_truthy_values(self):
+        for value in (True, "true", "TRUE", "1", "yes", "on", 1):
+            result = self.plugin.api_cancel_jobs({"all": value})
+            self.assertTrue(result["success"], (value, result))
+        self.assertEqual(
+            [call for call in self.manager.calls if call[0] == "cancel_all"],
+            [("cancel_all",)] * 7,
+        )
+
+    def test_api_cancel_jobs_job_ids_coercion(self):
+        cases = [
+            ({"all": False, "job_ids": ["a", "b"]}, ["a", "b"]),
+            ({"all": "false", "job_ids": "c,d"}, ["c", "d"]),
+            ({"job_ids": ("e",)}, ["e"]),
+            ({"job_ids": {"f"}}, ["f"]),
+            ({"job_ids": "g\ng"}, ["g"]),
+        ]
+        for payload, expected in cases:
+            self.assertTrue(self.plugin.api_cancel_jobs(payload)["success"])
+            self.assertIn(("cancel_many", expected), self.manager.calls)
+        self.assertNotIn(("cancel_all",), self.manager.calls)
+
+    def test_api_cancel_jobs_requires_job_ids(self):
+        for payload in (
+            None,
+            {},
+            {"all": False},
+            {"all": "0"},
+            {"job_ids": []},
+            {"job_ids": ""},
+            {"job_ids": [None, " "]},
+        ):
+            result = self.plugin.api_cancel_jobs(payload)
+            self.assertEqual(result, {"success": False, "message": "缺少任务 ID"})
+        self.assertEqual(self.manager.calls, [])
+
+    def test_api_remove_jobs_all_truthy_values(self):
+        for value in (True, "true", "1", "yes", "on"):
+            result = self.plugin.api_remove_jobs({"all": value})
+            self.assertTrue(result["success"], (value, result))
+        self.assertEqual(
+            [call for call in self.manager.calls if call[0] == "remove_all"],
+            [("remove_all",)] * 5,
+        )
+
+    def test_api_remove_jobs_job_ids_coercion(self):
+        self.plugin.api_remove_jobs({"job_ids": ["a", "b"]})
+        self.plugin.api_remove_jobs({"all": False, "job_ids": "c"})
+        self.plugin.api_remove_jobs({"job_ids": ("d", "d")})
+        self.assertIn(("remove_many", ["a", "b"]), self.manager.calls)
+        self.assertIn(("remove_many", ["c"]), self.manager.calls)
+        self.assertIn(("remove_many", ["d"]), self.manager.calls)
+        self.assertNotIn(("remove_all",), self.manager.calls)
+
+    def test_api_remove_jobs_requires_job_ids(self):
+        for payload in (
+            None,
+            {},
+            {"all": "off"},
+            {"job_ids": []},
+            {"job_ids": "  "},
+            {"job_ids": [None, ""]},
+        ):
+            result = self.plugin.api_remove_jobs(payload)
+            self.assertEqual(result, {"success": False, "message": "缺少任务 ID"})
+        self.assertEqual(self.manager.calls, [])
 
     def test_api_scan_delegates_to_scanner(self):
         filters = {"min_resolution": "2160p", "min_bitrate": 10}
@@ -368,6 +487,14 @@ class ApiTest(unittest.TestCase):
         plugin = VideoTranscoder()
         self.assertEqual(plugin.api_capabilities()["success"], False)
         self.assertEqual(plugin.api_jobs()["success"], False)
+        for result in (
+            plugin.api_cancel_jobs({"job_ids": ["abc"]}),
+            plugin.api_cancel_jobs({"all": True}),
+            plugin.api_remove_jobs({"job_ids": ["abc"]}),
+            plugin.api_remove_jobs({"all": True}),
+        ):
+            self.assertFalse(result["success"])
+            self.assertIn("尚未初始化", result["message"])
 
 
 class LifecycleTest(unittest.TestCase):

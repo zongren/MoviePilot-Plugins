@@ -103,6 +103,35 @@ def _dedupe_text_lines(lines: Iterable[Any]) -> List[str]:
     return result
 
 
+def normalize_job_ids(job_ids: Any) -> List[str]:
+    """把批量请求里的任务 ID 归一成去重、去空且保持顺序的列表。
+
+    兼容列表/元组/集合以及逗号、换行分隔的字符串，避免前端或脚本传入形式不一致。
+    """
+    if job_ids is None:
+        return []
+    if isinstance(job_ids, str):
+        raw: List[Any] = job_ids.replace("\r", "\n").replace("\n", ",").split(",")
+    elif isinstance(job_ids, (list, tuple, set)):
+        raw = list(job_ids)
+    else:
+        try:
+            raw = list(job_ids)
+        except TypeError:
+            raw = [job_ids]
+    result: List[str] = []
+    seen: set = set()
+    for item in raw:
+        if item is None:
+            continue
+        text = str(item).strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        result.append(text)
+    return result
+
+
 def format_ffmpeg_error(stderr_lines: Iterable[Any], returncode: int) -> str:
     """把 ffmpeg 的 stderr 汇总成可诊断的错误文本。
 
@@ -646,8 +675,23 @@ class TranscodeManager:
         ]
         return data
 
+    def _cancel_queued_locked(self, job: Dict[str, Any], now: float) -> None:
+        """把排队任务标记为已取消（调用方必须持有 ``self._lock``）。"""
+        job["status"] = "cancelled"
+        job["error"] = "用户取消"
+        job["finished_at"] = now
+        job["cancel_requested"] = False
+
+    def _stop_running_locked(self, job: Dict[str, Any]) -> None:
+        """请求停止运行中任务：置取消标记并唤醒其取消事件（调用方必须持有锁）。"""
+        job["cancel_requested"] = True
+        event = self._cancel_events.get(str(job.get("id") or ""))
+        if event:
+            event.set()
+
     def cancel(self, job_id: str) -> Dict[str, Any]:
         target = None
+        stopping = False
         with self._lock:
             for job in self._jobs:
                 if job.get("id") == job_id:
@@ -657,23 +701,215 @@ class TranscodeManager:
                 return {"success": False, "message": "任务不存在"}
             status = target.get("status")
             if status == "queued":
-                target["status"] = "cancelled"
-                target["error"] = "用户取消"
-                target["finished_at"] = _now()
-                target["cancel_requested"] = False
+                self._cancel_queued_locked(target, _now())
             elif status == "running":
-                target["cancel_requested"] = True
-                event = self._cancel_events.get(job_id)
-                if event:
-                    event.set()
-                self._persist(force=True)
-                return {"success": True, "message": "正在停止转码进程"}
+                self._stop_running_locked(target)
+                stopping = True
             else:
                 return {"success": False, "message": "当前状态不可取消"}
         self._persist(force=True)
+        if stopping:
+            return {"success": True, "message": "正在停止转码进程"}
         with self._cv:
             self._cv.notify_all()
         return {"success": True, "message": "已取消"}
+
+    @staticmethod
+    def _batch_cancel_message(
+        cancelled: int,
+        stopping: int,
+        skipped: int,
+        not_found: int,
+        ids: List[str],
+    ) -> str:
+        parts: List[str] = []
+        if cancelled:
+            parts.append(f"已取消 {cancelled} 个排队任务")
+        if stopping:
+            parts.append(f"正在停止 {stopping} 个运行中任务")
+        if cancelled or stopping:
+            if skipped:
+                parts.append(f"跳过 {skipped} 个不可取消任务")
+            if not_found:
+                parts.append(f"{not_found} 个任务不存在")
+            return "；".join(parts)
+        if not ids:
+            return "没有可取消的任务"
+        if skipped and not_found:
+            return f"所选任务均不可取消；{not_found} 个任务不存在"
+        if skipped:
+            return "所选任务均不可取消"
+        return "所选任务不存在"
+
+    def cancel_many(self, job_ids: Any) -> Dict[str, Any]:
+        """批量取消任务：排队任务立即取消，运行中任务请求停止，其余跳过。"""
+        ids = normalize_job_ids(job_ids)
+        cancelled = 0
+        stopping = 0
+        skipped = 0
+        not_found = 0
+        with self._lock:
+            by_id = {str(job.get("id") or ""): job for job in self._jobs}
+            now = _now()
+            for job_id in ids:
+                target = by_id.get(job_id)
+                if target is None:
+                    not_found += 1
+                    continue
+                status = target.get("status")
+                if status == "queued":
+                    self._cancel_queued_locked(target, now)
+                    cancelled += 1
+                elif status == "running":
+                    self._stop_running_locked(target)
+                    stopping += 1
+                else:
+                    skipped += 1
+            actionable = cancelled + stopping
+        if actionable:
+            self._persist(force=True)
+            with self._cv:
+                self._cv.notify_all()
+        return {
+            "success": actionable > 0,
+            "cancelled": cancelled,
+            "stopping": stopping,
+            "skipped": skipped,
+            "not_found": not_found,
+            "message": self._batch_cancel_message(
+                cancelled, stopping, skipped, not_found, ids
+            ),
+        }
+
+    def cancel_all(self) -> Dict[str, Any]:
+        """取消全部排队/运行中任务；已结束的任务记录保持不变。"""
+        cancelled = 0
+        stopping = 0
+        with self._lock:
+            now = _now()
+            for job in self._jobs:
+                status = job.get("status")
+                if status == "queued":
+                    self._cancel_queued_locked(job, now)
+                    cancelled += 1
+                elif status == "running":
+                    self._stop_running_locked(job)
+                    stopping += 1
+            actionable = cancelled + stopping
+        if actionable:
+            self._persist(force=True)
+            with self._cv:
+                self._cv.notify_all()
+        if not actionable:
+            return {
+                "success": False,
+                "message": "没有可取消的任务",
+                "cancelled": 0,
+                "stopping": 0,
+                "skipped": 0,
+                "not_found": 0,
+            }
+        return {
+            "success": True,
+            "cancelled": cancelled,
+            "stopping": stopping,
+            "skipped": 0,
+            "not_found": 0,
+            "message": self._batch_cancel_message(cancelled, stopping, 0, 0, []),
+        }
+
+    @staticmethod
+    def _batch_remove_message(
+        removed: int, skipped: int, not_found: int
+    ) -> str:
+        parts: List[str] = []
+        if removed:
+            parts.append(f"已移除 {removed} 条任务记录")
+        if skipped:
+            parts.append(f"跳过 {skipped} 个运行中任务")
+        if not_found:
+            parts.append(f"{not_found} 个任务不存在")
+        if removed:
+            return "；".join(parts)
+        if skipped:
+            message = "所选任务正在运行，请先取消后再删除"
+            if not_found:
+                message += f"；另有 {not_found} 个任务不存在"
+            return message
+        if not_found:
+            return "所选任务不存在"
+        return "没有可移除的任务记录"
+
+    def remove_many(self, job_ids: Any) -> Dict[str, Any]:
+        """批量移除任务记录：运行中任务跳过，排队与已结束记录直接移除。"""
+        ids = normalize_job_ids(job_ids)
+        removed = 0
+        skipped = 0
+        not_found = 0
+        with self._lock:
+            by_id = {str(job.get("id") or ""): job for job in self._jobs}
+            remove_ids: set = set()
+            for job_id in ids:
+                target = by_id.get(job_id)
+                if target is None:
+                    not_found += 1
+                    continue
+                if target.get("status") == "running":
+                    skipped += 1
+                    continue
+                remove_ids.add(job_id)
+            if remove_ids:
+                before = len(self._jobs)
+                self._jobs = [
+                    job for job in self._jobs if str(job.get("id") or "") not in remove_ids
+                ]
+                removed = before - len(self._jobs)
+        if removed:
+            self._persist(force=True)
+        return {
+            "success": removed > 0,
+            "removed": removed,
+            "skipped": skipped,
+            "not_found": not_found,
+            "message": self._batch_remove_message(removed, skipped, not_found),
+        }
+
+    def remove_all(self) -> Dict[str, Any]:
+        """移除全部非运行中任务记录；运行中任务保留并跳过。"""
+        with self._lock:
+            before = len(self._jobs)
+            kept = [job for job in self._jobs if job.get("status") == "running"]
+            removed = before - len(kept)
+            skipped = len(kept)
+            if removed:
+                self._jobs = kept
+        if removed:
+            self._persist(force=True)
+            message = f"已移除 {removed} 条任务记录"
+            if skipped:
+                message += f"；跳过 {skipped} 个运行中任务"
+            return {
+                "success": True,
+                "removed": removed,
+                "skipped": skipped,
+                "not_found": 0,
+                "message": message,
+            }
+        if skipped:
+            return {
+                "success": False,
+                "removed": 0,
+                "skipped": skipped,
+                "not_found": 0,
+                "message": f"仅剩运行中的任务，请先取消后再删除（{skipped} 个）",
+            }
+        return {
+            "success": False,
+            "removed": 0,
+            "skipped": 0,
+            "not_found": 0,
+            "message": "没有可移除的任务记录",
+        }
 
     def retry(self, job_id: str) -> Dict[str, Any]:
         config = self.config()

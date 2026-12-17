@@ -100,8 +100,8 @@ const DEFAULTS = {
   hw_decode: 'auto',
   output_mode: 'sibling',
   output_dir: '',
-  filename_suffix: '.transcoded',
-  remove_source: false,
+  filename_suffix: '',
+  remove_source: true,
   overwrite_existing: false,
 }
 

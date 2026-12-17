@@ -9,6 +9,7 @@ import {
   errorMessage,
   formatDuration,
   formatSize,
+  formatTime,
   isVideoFile,
   parentPath,
   statusColor,
@@ -107,6 +108,8 @@ const polling = ref(false)
 const scanError = ref('')
 const scanNotice = ref(null)
 const selected = ref([])
+const sortKey = ref('')
+const sortDir = ref('asc')
 
 let pollTimer = null
 
@@ -180,13 +183,81 @@ const resultGroups = computed(() => {
   return groups
 })
 
+// 结果排序：默认保持后端顺序；排序只发生在每个媒体库分组内部，分组顺序不变
+const SORTABLE_COLUMNS = ['name', 'size', 'modify_time']
+
+function compareRows(left, right, key) {
+  if (key === 'name') {
+    return String(left?.name || baseName(left?.path || '')).localeCompare(
+      String(right?.name || baseName(right?.path || '')),
+      undefined,
+      { numeric: true, sensitivity: 'base' },
+    )
+  }
+  const field = key === 'size' ? 'size' : 'modify_time'
+  const a = asNumber(left?.[field], 0)
+  const b = asNumber(right?.[field], 0)
+  if (a === b) return 0
+  return a < b ? -1 : 1
+}
+
+// 稳定排序：比较结果相同的行保持后端原始顺序（旧快照缺 modify_time 时按 0 处理）
+function sortGroupRows(rows) {
+  const key = sortKey.value
+  if (!key) return rows
+  const factor = sortDir.value === 'desc' ? -1 : 1
+  return rows
+    .map((row, index) => ({ row, index }))
+    .sort((left, right) => {
+      const result = compareRows(left.row, right.row, key)
+      return result !== 0 ? result * factor : left.index - right.index
+    })
+    .map(entry => entry.row)
+}
+
+// 修改时间首次点击按最新优先（降序），文件/大小首次点击升序；再次点击当前列切换方向
+function toggleSort(key) {
+  if (!SORTABLE_COLUMNS.includes(key)) return
+  if (sortKey.value === key) {
+    sortDir.value = sortDir.value === 'asc' ? 'desc' : 'asc'
+    return
+  }
+  sortKey.value = key
+  sortDir.value = key === 'modify_time' ? 'desc' : 'asc'
+}
+
+function sortIcon(key) {
+  if (sortKey.value !== key) return 'mdi-unfold-more-horizontal'
+  return sortDir.value === 'desc' ? 'mdi-arrow-down' : 'mdi-arrow-up'
+}
+
+function ariaSort(key) {
+  if (sortKey.value !== key) return 'none'
+  return sortDir.value === 'desc' ? 'descending' : 'ascending'
+}
+
+function sortTitle(key, label) {
+  if (sortKey.value === key) {
+    return sortDir.value === 'desc' ? `按${label}升序排序` : `按${label}降序排序`
+  }
+  const direction = key === 'modify_time' ? '降序' : '升序'
+  return `按${label}${direction}排序`
+}
+
 const displayGroups = computed(() => {
   if (!resultRows.value.length) return []
   if (!hasGroupData.value) {
     // 旧扫描快照：没有分组字段时保持原来的单表展示
-    return [{ key: '__legacy__', label: '', path: '', media_type: '', rows: resultRows.value }]
+    return [{
+      key: '__legacy__',
+      label: '',
+      path: '',
+      media_type: '',
+      rows: sortGroupRows(resultRows.value),
+    }]
   }
-  return resultGroups.value
+  // 只在每个媒体库分组内部排序，分组顺序始终与后端返回一致
+  return resultGroups.value.map(group => ({ ...group, rows: sortGroupRows(group.rows) }))
 })
 
 const disallowedSelected = computed(() => rootsList.value
@@ -591,6 +662,11 @@ function applySnapshot(snapshot) {
     selectedRoots.value = rootsToKeys(roots)
   }
   if (previousId && previousId !== data.id) selected.value = []
+  if (previousId !== data.id) {
+    // 切换到新的扫描结果时回到后端默认顺序
+    sortKey.value = ''
+    sortDir.value = 'asc'
+  }
   rootsInitialized.value = true
   reconcileSelectedRoots()
   ensureLegacySelectedChips()
@@ -632,6 +708,9 @@ async function startScan() {
     })
     if (!body || body.success === false) throw new Error(body?.message || '扫描启动失败')
     selected.value = []
+    // 新扫描默认回到后端顺序，避免沿用上一次结果的排序状态
+    sortKey.value = ''
+    sortDir.value = 'asc'
     if (body.scan) applySnapshot(body.scan)
     scanNotice.value = { type: 'info', text: body.message || '扫描已开始' }
     if (isRunning.value) startPolling()
@@ -830,6 +909,8 @@ function openDialog() {
   updateSmallScreen()
   scanError.value = ''
   rootsTouched.value = false
+  sortKey.value = ''
+  sortDir.value = 'asc'
   loadRoots()
   restoreStatus()
 }
@@ -1226,6 +1307,7 @@ onBeforeUnmount(stopPolling)
                 v-for="group in displayGroups"
                 :key="group.key"
                 class="vt-result-group"
+                :data-group-key="group.key"
               >
                 <!-- 分组头：单组也显示，便于确认文件归属的媒体库/目录 -->
                 <div v-if="hasGroupData" class="vt-group-head">
@@ -1257,36 +1339,81 @@ onBeforeUnmount(stopPolling)
                   <VTable density="compact" hover class="vt-scan-table">
                     <thead>
                       <tr>
-                      <th class="text-center" style="width: 48px;">
-                        <VCheckbox
-                          v-if="hasGroupData"
-                          :model-value="groupSelected(group)"
-                          :indeterminate="groupIndeterminate(group)"
-                          density="compact"
-                          hide-details
-                          :aria-label="`全选 ${group.label}`"
-                          @update:model-value="value => toggleGroup(group, value)"
-                        />
-                        <VCheckbox
-                          v-else
-                          :model-value="allSelected"
-                          :indeterminate="someSelected && !allSelected"
-                          density="compact"
-                          hide-details
-                          @update:model-value="selectAllRows"
-                        />
-                      </th>
-                      <th class="text-start">文件</th>
-                      <th class="text-start" style="width: 150px;">分辨率</th>
-                      <th class="text-start" style="width: 100px;">帧率</th>
-                      <th class="text-start" style="width: 120px;">码率</th>
-                      <th class="text-start" style="width: 100px;">大小</th>
-                      <th class="text-start" style="width: 100px;">时长</th>
-                      <th class="text-start" style="width: 170px;">编码</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr v-for="row in group.rows" :key="row.path">
+                        <th class="text-center" style="width: 48px;" scope="col">
+                          <VCheckbox
+                            v-if="hasGroupData"
+                            :model-value="groupSelected(group)"
+                            :indeterminate="groupIndeterminate(group)"
+                            density="compact"
+                            hide-details
+                            :aria-label="`全选 ${group.label}`"
+                            @update:model-value="value => toggleGroup(group, value)"
+                          />
+                          <VCheckbox
+                            v-else
+                            :model-value="allSelected"
+                            :indeterminate="someSelected && !allSelected"
+                            density="compact"
+                            hide-details
+                            @update:model-value="selectAllRows"
+                          />
+                        </th>
+                        <th class="text-start" scope="col" :aria-sort="ariaSort('name')">
+                          <button
+                            type="button"
+                            class="vt-sort-btn"
+                            data-sort-key="name"
+                            :data-sort-icon="sortIcon('name')"
+                            :title="sortTitle('name', '文件')"
+                            :aria-label="sortTitle('name', '文件')"
+                            @click="toggleSort('name')"
+                          >
+                            <span>文件</span>
+                            <VIcon size="14" class="vt-sort-icon" :icon="sortIcon('name')" />
+                          </button>
+                        </th>
+                        <th class="text-start" style="width: 150px;" scope="col">分辨率</th>
+                        <th class="text-start" style="width: 100px;" scope="col">帧率</th>
+                        <th class="text-start" style="width: 120px;" scope="col">码率</th>
+                        <th class="text-start" style="width: 100px;" scope="col" :aria-sort="ariaSort('size')">
+                          <button
+                            type="button"
+                            class="vt-sort-btn"
+                            data-sort-key="size"
+                            :data-sort-icon="sortIcon('size')"
+                            :title="sortTitle('size', '大小')"
+                            :aria-label="sortTitle('size', '大小')"
+                            @click="toggleSort('size')"
+                          >
+                            <span>大小</span>
+                            <VIcon size="14" class="vt-sort-icon" :icon="sortIcon('size')" />
+                          </button>
+                        </th>
+                        <th class="text-start" style="width: 100px;" scope="col">时长</th>
+                        <th class="text-start" style="width: 160px;" scope="col" :aria-sort="ariaSort('modify_time')">
+                          <button
+                            type="button"
+                            class="vt-sort-btn"
+                            data-sort-key="modify_time"
+                            :data-sort-icon="sortIcon('modify_time')"
+                            :title="sortTitle('modify_time', '修改时间')"
+                            :aria-label="sortTitle('modify_time', '修改时间')"
+                            @click="toggleSort('modify_time')"
+                          >
+                            <span>修改时间</span>
+                            <VIcon size="14" class="vt-sort-icon" :icon="sortIcon('modify_time')" />
+                          </button>
+                        </th>
+                        <th class="text-start" style="width: 170px;" scope="col">编码</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                    <tr
+                      v-for="row in group.rows"
+                      :key="row.path"
+                      :data-row-path="row.path"
+                      :data-row-name="row.name || baseName(row.path)"
+                    >
                       <td class="text-center">
                         <VCheckbox
                           :model-value="selectedSet.has(row.path)"
@@ -1317,6 +1444,7 @@ onBeforeUnmount(stopPolling)
                       <td class="text-body-2">{{ bitrateText(row) }}</td>
                       <td class="text-body-2">{{ sizeText(row) }}</td>
                       <td class="text-body-2">{{ durationText(row) }}</td>
+                      <td class="text-body-2 vt-cell-modify-time">{{ formatTime(row.modify_time) }}</td>
                       <td>
                         <VChip size="x-small" variant="tonal" color="info">{{ row.codec_label || row.codec || '-' }}</VChip>
                         <VChip v-if="row.hdr" size="x-small" variant="tonal" color="warning" class="ms-1">HDR</VChip>
@@ -1489,6 +1617,31 @@ onBeforeUnmount(stopPolling)
 
 .vt-scan-table td {
   vertical-align: top;
+}
+
+.vt-sort-btn {
+  align-items: center;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  font: inherit;
+  gap: 4px;
+  justify-content: flex-start;
+  padding: 0;
+  text-transform: none;
+  width: 100%;
+}
+
+.vt-sort-btn:hover,
+.vt-sort-btn:focus-visible {
+  color: rgb(var(--v-theme-primary));
+}
+
+.vt-sort-btn:focus-visible {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: 2px;
 }
 
 .vt-path-cell {

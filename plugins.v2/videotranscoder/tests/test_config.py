@@ -44,10 +44,17 @@ class PluginConfigTest(unittest.TestCase):
         self.assertEqual(config.hw_decode, "auto")
         self.assertEqual(config.default_codec, "hevc")
         self.assertEqual(config.allowed_roots, ["/medias"])
-        self.assertFalse(config.remove_source)
+        # 默认输出：同目录 + 空后缀 + 成功后删除源文件 = 原地替换源文件
+        self.assertEqual(config.output_mode, "sibling")
+        self.assertEqual(config.filename_suffix, "")
+        self.assertTrue(config.remove_source)
         self.assertFalse(config.overwrite_existing)
         self.assertEqual(config.effective_concurrency, 1)
         self.assertEqual(config.effective_ffmpeg, "ffmpeg")
+        options = config.default_options()
+        self.assertEqual(options.filename_suffix, "")
+        self.assertTrue(options.remove_source)
+        self.assertEqual(options.validate(), [])
 
     def test_string_values_are_coerced(self):
         config = PluginConfig.from_dict(
@@ -91,14 +98,24 @@ class PluginConfigTest(unittest.TestCase):
         self.assertEqual(options.quality, 23)  # 超出 HEVC CRF 范围后恢复默认
         self.assertEqual(options.audio_bitrate, 640)
 
-    def test_empty_default_suffix_requires_remove_source(self):
-        # 同目录输出且未开启删除源文件：空后缀回退为默认值
-        config = PluginConfig.from_dict({"filename_suffix": ""})
-        self.assertEqual(config.filename_suffix, ".transcoded")
-        # 开启删除源文件后允许空后缀（管理页默认参数即原地替换）
+    def test_empty_suffix_fallback_when_remove_source_disabled(self):
+        # 默认值：空后缀 + 删除源文件 = 原地替换
+        config = PluginConfig.from_dict({})
+        self.assertEqual(config.filename_suffix, "")
+        self.assertTrue(config.remove_source)
+        self.assertEqual(config.default_options().filename_suffix, "")
+        # 显式开启删除源文件后允许空后缀
         config = PluginConfig.from_dict({"filename_suffix": "", "remove_source": True})
         self.assertEqual(config.filename_suffix, "")
         self.assertEqual(config.default_options().filename_suffix, "")
+        # 同目录输出且关闭删除源文件：空后缀回退为 .transcoded 安全值
+        config = PluginConfig.from_dict({"filename_suffix": "", "remove_source": False})
+        self.assertEqual(config.filename_suffix, ".transcoded")
+        self.assertFalse(config.default_options().remove_source)
+        self.assertEqual(config.default_options().filename_suffix, ".transcoded")
+        # 仅关闭删除源文件（未显式提供后缀）同样回退，避免原地覆盖
+        config = PluginConfig.from_dict({"remove_source": False})
+        self.assertEqual(config.filename_suffix, ".transcoded")
 
     def test_default_options_merge(self):
         config = PluginConfig.from_dict(
@@ -228,8 +245,17 @@ class JobOptionsTest(unittest.TestCase):
         )
         self.assertTrue(JobOptions.from_dict({"resolution": "custom", "custom_width": 10}).validate())
         self.assertTrue(JobOptions.from_dict({"fps": "custom", "fps_custom": "abc"}).validate())
-        # 同目录输出且后缀为空：默认拒绝（会覆盖源文件）
-        self.assertTrue(JobOptions.from_dict({"filename_suffix": "", "output_mode": "sibling"}).validate())
+        # 默认参数（空后缀 + 成功后删除源文件）即原地替换，校验通过
+        defaults = JobOptions()
+        self.assertEqual(defaults.filename_suffix, "")
+        self.assertTrue(defaults.remove_source)
+        self.assertEqual(defaults.validate(), [])
+        # 显式关闭“成功后删除源文件”后，同目录空后缀被拒绝（会覆盖源文件）
+        self.assertTrue(
+            JobOptions.from_dict(
+                {"filename_suffix": "", "output_mode": "sibling", "remove_source": False}
+            ).validate()
+        )
         # 开启“成功后删除源文件”后允许原地替换源文件
         self.assertEqual(
             JobOptions.from_dict(
@@ -283,7 +309,7 @@ class PathSafetyTest(unittest.TestCase):
 
     def test_build_output_path_sibling_and_unique(self):
         config = PluginConfig.from_dict({"allowed_roots": [str(self.media)]})
-        options = JobOptions.from_dict({"container": "mkv"})
+        options = JobOptions.from_dict({"container": "mkv", "filename_suffix": ".transcoded"})
         dest, error = build_output_path(str(self.video), options, config)
         self.assertIsNone(error)
         self.assertEqual(dest.name, "movie (2024).transcoded.mkv")
@@ -296,7 +322,9 @@ class PathSafetyTest(unittest.TestCase):
 
     def test_build_output_path_overwrite(self):
         config = PluginConfig.from_dict({"allowed_roots": [str(self.media)]})
-        options = JobOptions.from_dict({"container": "mkv", "overwrite_existing": True})
+        options = JobOptions.from_dict(
+            {"container": "mkv", "filename_suffix": ".transcoded", "overwrite_existing": True}
+        )
         dest, _ = build_output_path(str(self.video), options, config)
         dest.write_text("existing")
         dest2, error = build_output_path(str(self.video), options, config)
@@ -312,19 +340,25 @@ class PathSafetyTest(unittest.TestCase):
         dest, error = build_output_path(str(self.video), options, config)
         self.assertIsNone(error)
         self.assertEqual(dest, output / "movie (2024).mp4")
-        # 同目录且后缀为空会与源文件相同
+        # 同目录且后缀为空、但关闭删除源文件时会与源文件相同（覆盖风险）
         options = JobOptions.from_dict(
-            {"container": "mkv", "output_mode": "sibling", "filename_suffix": ""}
+            {
+                "container": "mkv",
+                "output_mode": "sibling",
+                "filename_suffix": "",
+                "remove_source": False,
+            }
         )
         _, error = build_output_path(str(self.video), options, config)
         self.assertIn("后缀", error)
-        # 目录模式但输出目录与源目录相同 + 空后缀
+        # 目录模式但输出目录与源目录相同 + 空后缀 + 关闭删除源文件
         options = JobOptions.from_dict(
             {
                 "container": "mkv",
                 "output_mode": "directory",
                 "output_dir": str(self.media),
                 "filename_suffix": "",
+                "remove_source": False,
             }
         )
         _, error = build_output_path(str(self.video), options, config)
@@ -372,6 +406,22 @@ class PathSafetyTest(unittest.TestCase):
 
     def test_build_output_path_inplace_replace(self):
         config = PluginConfig.from_dict({"allowed_roots": [str(self.media)]})
+        # 默认插件配置（空后缀 + 成功后删除源文件）端到端即原地替换
+        default_config = PluginConfig.from_dict({"allowed_roots": [str(self.media)]})
+        default_options = default_config.default_options()
+        self.assertEqual(default_options.filename_suffix, "")
+        self.assertTrue(default_options.remove_source)
+        dest, error = build_output_path(str(self.video), default_options, default_config)
+        self.assertIsNone(error)
+        self.assertEqual(dest.resolve(), self.video.resolve())
+
+        # 默认 JobOptions（空后缀 + 成功后删除源文件）同样原地替换
+        dest, error = build_output_path(
+            str(self.video), JobOptions.from_dict({"container": "mkv"}), config
+        )
+        self.assertIsNone(error)
+        self.assertEqual(dest.resolve(), self.video.resolve())
+
         # 空后缀 + 成功后删除源文件 = 原地替换，输出路径就是源文件
         options = JobOptions.from_dict(
             {
@@ -387,7 +437,12 @@ class PathSafetyTest(unittest.TestCase):
 
         # 不开启删除源文件时仍然禁止同目录空后缀
         options = JobOptions.from_dict(
-            {"container": "mkv", "output_mode": "sibling", "filename_suffix": ""}
+            {
+                "container": "mkv",
+                "output_mode": "sibling",
+                "filename_suffix": "",
+                "remove_source": False,
+            }
         )
         dest, error = build_output_path(str(self.video), options, config)
         self.assertIsNone(dest)

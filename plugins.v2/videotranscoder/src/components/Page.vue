@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import ConfirmDialog from './ConfirmDialog.vue'
 import FilePickerDialog from './FilePickerDialog.vue'
 import ScanDialog from './ScanDialog.vue'
 import {
@@ -30,6 +31,7 @@ import {
  *  - GET  plugin/{id}/jobs                  队列与进度
  *  - POST plugin/{id}/jobs/add              添加任务
  *  - POST plugin/{id}/job/cancel|retry|remove
+ *  - POST plugin/{id}/jobs/cancel|remove    批量/全部取消或移除任务
  *  - POST plugin/{id}/jobs/clear
  */
 const props = defineProps({
@@ -63,8 +65,9 @@ const INITIAL_OPTIONS = {
   hw_decode: 'auto',
   output_mode: 'sibling',
   output_dir: '',
-  filename_suffix: '.transcoded',
-  remove_source: false,
+  // 默认：文件名后缀留空 + 成功后删除源文件 = 同目录原地替换（校验通过后原子替换）
+  filename_suffix: '',
+  remove_source: true,
   overwrite_existing: false,
 }
 
@@ -186,6 +189,26 @@ const refreshing = ref(false)
 const errors = reactive({ caps: '', jobs: '', probe: '', create: '', action: '' })
 const notice = ref(null)
 
+// 任务队列多选（仅保存 id；刷新后自动剔除已不存在的任务）
+const selectedJobIds = ref([])
+
+// 自定义确认弹窗状态（替换浏览器原生确认框）
+const confirmDialog = reactive({
+  open: false,
+  title: '',
+  message: '',
+  items: [],
+  warnings: [],
+  confirmText: '确定',
+  confirmColor: 'error',
+  loading: false,
+  error: '',
+})
+let pendingConfirmAction = null
+
+const JOB_CANCELLABLE_STATUSES = ['queued', 'running']
+const JOB_FINISHED_STATUSES = ['completed', 'failed', 'cancelled']
+
 let refreshTimer = null
 
 // ---------------------------------------------------------------- 派生状态
@@ -214,14 +237,14 @@ const pickerInitialPath = computed(() => {
 
 const providerEnabled = computed(() => queue.enabled !== false)
 const copyVideo = computed(() => options.video_mode === 'copy')
+const suffixEmpty = computed(() => !String(options.filename_suffix || '').trim())
 // 文件名后缀为空 + 成功后删除源文件 + 同目录 = 原地替换源文件（同名）
 const inplaceReplace = computed(() => (
   options.remove_source
   && options.output_mode === 'sibling'
-  && !String(options.filename_suffix || '').trim()
+  && suffixEmpty.value
 ))
 const canSubmit = computed(() => providerEnabled.value && paths.value.length > 0 && !submitting.value)
-const hasRunningJobs = computed(() => jobs.value.some(job => ['queued', 'running'].includes(job.status)))
 
 // ---------------------------------------------------------------- 任务队列分页（纯前端）
 // 后端 /jobs 一次返回全部记录（keep_history 上限 1000），这里只对渲染做分页。
@@ -240,6 +263,46 @@ const jobsPageEnd = computed(() => Math.min(
   jobs.value.length,
   jobsCurrentPage.value * jobsPerPageSize.value,
 ))
+
+// ---------------------------------------------------------------- 任务队列多选与批量操作
+function isCancellableJob(job) {
+  return Boolean(job) && JOB_CANCELLABLE_STATUSES.includes(job.status)
+}
+
+function isRemovableJob(job) {
+  return Boolean(job) && job.status !== 'running'
+}
+
+function jobDisplayName(job) {
+  return baseName(job?.source) || String(job?.id || '')
+}
+
+const selectedSet = computed(() => new Set(selectedJobIds.value))
+// 顺序跟随当前队列顺序，避免跨页勾选后 payload 顺序不稳定
+const selectedJobs = computed(() => jobs.value.filter(job => selectedSet.value.has(job.id)))
+const selectedCount = computed(() => selectedJobs.value.length)
+const selectedCancellableJobs = computed(() => selectedJobs.value.filter(isCancellableJob))
+const selectedRemovableJobs = computed(() => selectedJobs.value.filter(isRemovableJob))
+const cancellableJobs = computed(() => jobs.value.filter(isCancellableJob))
+const nonRunningJobs = computed(() => jobs.value.filter(isRemovableJob))
+const finishedJobs = computed(() => jobs.value.filter(job => JOB_FINISHED_STATUSES.includes(job.status)))
+const canCancelSelected = computed(() => selectedCancellableJobs.value.length > 0)
+const canRemoveSelected = computed(() => selectedRemovableJobs.value.length > 0)
+const canCancelAll = computed(() => (
+  asNumber(summary.queued, 0) + asNumber(summary.running, 0) > 0
+))
+const canRemoveAll = computed(() => nonRunningJobs.value.length > 0)
+const hasSelection = computed(() => selectedJobs.value.length > 0)
+const pageSelectedCount = computed(() => (
+  pagedJobs.value.filter(job => selectedSet.value.has(job.id)).length
+))
+const pageAllSelected = computed(() => (
+  pagedJobs.value.length > 0 && pageSelectedCount.value === pagedJobs.value.length
+))
+const pageSomeSelected = computed(() => (
+  pageSelectedCount.value > 0 && !pageAllSelected.value
+))
+
 const selectedResolutionNeedsWidth = computed(() => options.resolution === 'custom')
 const selectedFpsNeedsCustom = computed(() => options.fps === 'custom')
 const SHORT_CODEC = { h264: 'H.264', hevc: 'H.265', av1: 'AV1', vp9: 'VP9' }
@@ -372,6 +435,7 @@ async function loadJobs(silent = false) {
     const body = await apiGet(`${basePath.value}/jobs`)
     if (!body || body.success === false) throw new Error(body?.message || '任务列表读取失败')
     jobs.value = asArray(body.jobs)
+    pruneSelectedJobs(new Set(jobs.value.map(job => job.id).filter(Boolean)))
     const incoming = asObject(body.summary)
     summary.total = asNumber(incoming.total, jobs.value.length)
     for (const status of ['queued', 'running', 'completed', 'failed', 'cancelled']) {
@@ -528,17 +592,103 @@ async function addJobs() {
   }
 }
 
+// ---------------------------------------------------------------- 队列多选 / 自定义确认弹窗
+function pruneSelectedJobs(validIds) {
+  if (!selectedJobIds.value.length) return
+  const valid = validIds instanceof Set ? validIds : new Set(validIds)
+  const next = selectedJobIds.value.filter(id => valid.has(id))
+  if (next.length !== selectedJobIds.value.length) selectedJobIds.value = next
+}
+
+function toggleJobSelection(jobId, selected) {
+  if (!jobId) return
+  const has = selectedSet.value.has(jobId)
+  if (selected && !has) selectedJobIds.value = [...selectedJobIds.value, jobId]
+  else if (!selected && has) selectedJobIds.value = selectedJobIds.value.filter(id => id !== jobId)
+}
+
+function removeSelectedJobId(jobId) {
+  if (!selectedSet.value.has(jobId)) return
+  selectedJobIds.value = selectedJobIds.value.filter(id => id !== jobId)
+}
+
+// 当前页表头复选框：只增删当前页的选中状态，保留其它页已选项
+function togglePageSelection(selected) {
+  const pageIds = pagedJobs.value.map(job => job.id).filter(Boolean)
+  if (!pageIds.length) return
+  if (selected) {
+    const existing = new Set(selectedJobIds.value)
+    const additions = pageIds.filter(id => !existing.has(id))
+    if (additions.length) selectedJobIds.value = [...selectedJobIds.value, ...additions]
+  } else {
+    const pageSet = new Set(pageIds)
+    selectedJobIds.value = selectedJobIds.value.filter(id => !pageSet.has(id))
+  }
+}
+
+function clearJobSelection() {
+  selectedJobIds.value = []
+}
+
+function openConfirmDialog(config, action) {
+  confirmDialog.title = config.title || '确认操作'
+  confirmDialog.message = config.message || ''
+  confirmDialog.items = asArray(config.items).filter(Boolean)
+  confirmDialog.warnings = asArray(config.warnings).filter(Boolean)
+  confirmDialog.confirmText = config.confirmText || '确定'
+  confirmDialog.confirmColor = config.confirmColor || 'error'
+  confirmDialog.loading = false
+  confirmDialog.error = ''
+  pendingConfirmAction = action || null
+  confirmDialog.open = true
+}
+
+function closeConfirmDialog() {
+  if (confirmDialog.loading) return
+  confirmDialog.open = false
+  confirmDialog.error = ''
+  pendingConfirmAction = null
+}
+
+async function submitConfirmDialog() {
+  if (!confirmDialog.open || confirmDialog.loading) return
+  confirmDialog.loading = true
+  confirmDialog.error = ''
+  const action = pendingConfirmAction
+  try {
+    if (action) await action()
+    confirmDialog.open = false
+    pendingConfirmAction = null
+  } catch (error) {
+    // 失败时保持弹窗打开，并在弹窗内展示错误
+    confirmDialog.error = errorMessage(error, '操作失败')
+  } finally {
+    confirmDialog.loading = false
+  }
+}
+
 // ---------------------------------------------------------------- 行操作
-async function jobAction(kind, job) {
-  if (!job?.id || actionJobId.value) return
-  const displayName = baseName(job.source)
-  if (kind === 'cancel' && !window.confirm(`确定停止「${displayName}」的转码进程吗？`)) return
-  if (kind === 'remove' && !window.confirm('确定移除该任务记录吗？不会删除已生成的文件。')) return
+async function performSingleJobAction(kind, job, fallbackMessage) {
   actionJobId.value = job.id
-  errors.action = ''
   notice.value = null
+  errors.action = ''
   try {
     const body = await apiPost(`${basePath.value}/job/${kind}`, { job_id: job.id })
+    if (!body || body.success === false) throw new Error(body?.message || fallbackMessage || '操作失败')
+    notice.value = { type: 'success', text: body.message || fallbackMessage || '操作成功' }
+    removeSelectedJobId(job.id)
+    await loadJobs(true)
+  } finally {
+    actionJobId.value = ''
+  }
+}
+
+async function retryJob(job) {
+  actionJobId.value = job.id
+  notice.value = null
+  errors.action = ''
+  try {
+    const body = await apiPost(`${basePath.value}/job/retry`, { job_id: job.id })
     if (!body || body.success === false) throw new Error(body?.message || '操作失败')
     notice.value = { type: 'success', text: body.message || '操作成功' }
     await loadJobs(true)
@@ -549,17 +699,151 @@ async function jobAction(kind, job) {
   }
 }
 
-async function clearFinished() {
-  if (!window.confirm('确定清理所有已完成/失败/取消的任务记录吗？不会删除文件。')) return
+function jobAction(kind, job) {
+  if (!job?.id || actionJobId.value || confirmDialog.loading) return
+  const displayName = jobDisplayName(job)
+  if (kind === 'cancel') {
+    openConfirmDialog({
+      title: '取消转码任务',
+      message: `确定停止「${displayName}」的转码进程吗？`,
+      items: [displayName],
+      warnings: [
+        '取消会停止该任务的 ffmpeg 进程（等待中的任务不再启动）；已生成的输出/临时文件不会自动删除。',
+        '已取消的任务记录会保留在队列中，可稍后“重试”或“移除”。',
+      ],
+      confirmText: '确认取消',
+      confirmColor: 'warning',
+    }, () => performSingleJobAction('cancel', job, '已取消'))
+    return
+  }
+  if (kind === 'remove') {
+    openConfirmDialog({
+      title: '移除任务记录',
+      message: '确定移除该任务记录吗？',
+      items: [displayName],
+      warnings: [
+        '只会删除队列中的该条任务记录，不会删除已生成的视频文件或源文件。',
+      ],
+      confirmText: '确认移除',
+      confirmColor: 'error',
+    }, () => performSingleJobAction('remove', job, '已移除任务记录'))
+    return
+  }
+  // 重试为非破坏性操作，保持直接执行
+  retryJob(job)
+}
+
+// ---------------------------------------------------------------- 批量 / 全部操作
+async function performBatchJobAction(path, payload, fallbackMessage) {
+  notice.value = null
   errors.action = ''
-  try {
+  const body = await apiPost(`${basePath.value}/${path}`, payload)
+  if (!body || body.success === false) throw new Error(body?.message || fallbackMessage || '操作失败')
+  notice.value = { type: 'success', text: body.message || fallbackMessage || '操作成功' }
+  selectedJobIds.value = []
+  await loadJobs(true)
+}
+
+function requestCancelSelected() {
+  const targets = selectedJobs.value
+  if (!targets.length || !selectedCancellableJobs.value.length) return
+  const skippedCount = targets.length - selectedCancellableJobs.value.length
+  openConfirmDialog({
+    title: '取消所选任务',
+    message: `确定取消所选的 ${targets.length} 个任务吗？`,
+    items: targets.map(jobDisplayName),
+    warnings: [
+      '取消会停止运行中的 ffmpeg 进程，等待中的任务不再启动；已生成的文件不会自动删除。',
+      skippedCount > 0
+        ? `所选任务中有 ${skippedCount} 个已完成/失败/已取消的任务不可取消，将自动跳过。`
+        : '仅等待中/运行中的任务会被取消，其余状态将自动跳过。',
+    ],
+    confirmText: '确认取消',
+    confirmColor: 'warning',
+  }, () => performBatchJobAction('jobs/cancel', {
+    job_ids: targets.map(job => job.id),
+  }, '已取消所选任务'))
+}
+
+function requestRemoveSelected() {
+  const targets = selectedJobs.value
+  if (!targets.length || !selectedRemovableJobs.value.length) return
+  const skippedCount = targets.length - selectedRemovableJobs.value.length
+  openConfirmDialog({
+    title: '删除所选任务记录',
+    message: `确定删除所选的 ${targets.length} 个任务记录吗？`,
+    items: targets.map(jobDisplayName),
+    warnings: [
+      '只会删除队列中的任务记录，不会删除已生成的视频文件或源文件。',
+      skippedCount > 0
+        ? `所选任务中有 ${skippedCount} 个正在运行，暂时无法删除，将自动跳过。`
+        : '正在运行的任务无法删除，请先取消后再删除。',
+    ],
+    confirmText: '确认删除',
+    confirmColor: 'error',
+  }, () => performBatchJobAction('jobs/remove', {
+    job_ids: targets.map(job => job.id),
+  }, '已删除所选任务记录'))
+}
+
+function requestCancelAll() {
+  if (!canCancelAll.value) return
+  const targets = cancellableJobs.value
+  const cancellableCount = targets.length
+    || (asNumber(summary.queued, 0) + asNumber(summary.running, 0))
+  openConfirmDialog({
+    title: '取消全部任务',
+    message: `确定取消全部等待中和运行中的任务吗？（共 ${cancellableCount} 个）`,
+    items: targets.map(jobDisplayName),
+    warnings: [
+      '会停止所有运行中的 ffmpeg 进程；已生成的输出/临时文件不会自动删除。',
+      '已完成/失败/已取消的历史记录不受影响。',
+    ],
+    confirmText: '确认取消全部',
+    confirmColor: 'warning',
+  }, () => performBatchJobAction('jobs/cancel', { all: true }, '已取消全部任务'))
+}
+
+function requestRemoveAll() {
+  if (!canRemoveAll.value) return
+  const targets = nonRunningJobs.value
+  const runningCount = jobs.value.filter(job => job.status === 'running').length
+  openConfirmDialog({
+    title: '删除全部任务记录',
+    message: `确定删除全部 ${targets.length} 条非运行中的任务记录吗？`,
+    items: targets.map(jobDisplayName),
+    warnings: [
+      '只会删除队列中的任务记录，不会删除已生成的视频文件或源文件。',
+      runningCount > 0
+        ? `运行中的 ${runningCount} 个任务不会被删除，将自动跳过。`
+        : '运行中的任务不会被删除。',
+    ],
+    confirmText: '确认删除全部',
+    confirmColor: 'error',
+  }, () => performBatchJobAction('jobs/remove', { all: true }, '已删除全部任务记录'))
+}
+
+function requestClearFinished() {
+  const targets = finishedJobs.value
+  if (!targets.length) return
+  openConfirmDialog({
+    title: '清理历史任务',
+    message: `确定清理所有已完成/失败/取消的任务记录吗？（共 ${targets.length} 条）`,
+    items: targets.map(jobDisplayName),
+    warnings: [
+      '只会删除队列中的任务记录，不会删除已生成的视频文件或源文件。',
+      '等待中/运行中的任务不受影响。',
+    ],
+    confirmText: '确认清理',
+    confirmColor: 'warning',
+  }, async () => {
+    notice.value = null
+    errors.action = ''
     const body = await apiPost(`${basePath.value}/jobs/clear`, {})
     if (!body || body.success === false) throw new Error(body?.message || '清理失败')
     notice.value = { type: 'success', text: body.message || '已清理历史任务' }
     await loadJobs(true)
-  } catch (error) {
-    errors.action = errorMessage(error, '清理失败')
-  }
+  })
 }
 
 function resetOptions() {
@@ -1102,9 +1386,10 @@ onBeforeUnmount(() => {
                         <VTextField
                           v-model="options.filename_suffix"
                           label="文件名后缀"
-                          placeholder=".transcoded"
+                          placeholder="留空（原地替换，不追加后缀）"
+                          hint="默认留空：同目录输出并开启“成功后删除源文件”时原地替换源文件；需保留源文件可填写 .transcoded"
+                          persistent-hint
                           density="compact"
-                          hide-details
                         />
                       </VCol>
                     </VRow>
@@ -1132,11 +1417,11 @@ onBeforeUnmount(() => {
                       density="compact"
                       class="mt-2"
                       :text="inplaceReplace
-                        ? '文件名后缀为空：输出会先写入临时文件，ffprobe 校验通过后原地替换源文件（文件名不变）；失败或取消会保留原片。'
+                        ? '当前为默认的原地替换模式（文件名后缀留空 + 成功后删除源文件）：输出先写入临时文件，ffprobe 校验通过后原地替换源文件（文件名不变）；失败或取消会保留原片。'
                         : '将在输出文件通过 ffprobe 校验后删除源文件；此操作不可恢复，请确认已备份原片。'"
                     />
                     <VAlert
-                      v-if="!options.filename_suffix && !options.remove_source && options.output_mode === 'sibling'"
+                      v-if="suffixEmpty && !options.remove_source && options.output_mode === 'sibling'"
                       type="warning"
                       variant="tonal"
                       density="compact"
@@ -1154,6 +1439,23 @@ onBeforeUnmount(() => {
                 </div>
                 <div class="text-caption mt-1">
                   解析结果仅作预览；加入队列时插件会按当前参数重新校验并使用最新的硬件能力。
+                </div>
+              </VAlert>
+
+              <VAlert
+                v-if="inplaceReplace"
+                type="warning"
+                variant="tonal"
+                density="compact"
+                class="mt-3"
+                data-testid="inplace-default-warning"
+              >
+                <div class="vt-plan-hint">
+                  <VIcon icon="mdi-alert-outline" size="18" class="me-1" />
+                  <span>
+                    默认原地替换：任务成功后会用转码输出替换源文件（先写临时文件并通过 ffprobe 校验，失败或取消保留原片）；
+                    如需保留原片，请在“高级选项”中填写文件名后缀或关闭“成功后删除源文件”。
+                  </span>
                 </div>
               </VAlert>
 
@@ -1204,12 +1506,88 @@ onBeforeUnmount(() => {
                   <VChip size="small" color="primary" variant="tonal">运行 {{ summary.running }}</VChip>
                   <VChip size="small" color="success" variant="tonal">完成 {{ summary.completed }}</VChip>
                   <VChip size="small" color="error" variant="tonal">失败 {{ summary.failed }}</VChip>
-                  <VBtn variant="text" size="small" prepend-icon="mdi-broom" @click="clearFinished">清理历史</VBtn>
+                  <VBtn
+                    variant="text"
+                    size="small"
+                    prepend-icon="mdi-broom"
+                  class="vt-clear-history"
+                  data-testid="clear-history"
+                  :disabled="!finishedJobs.length"
+                  @click="requestClearFinished"
+                >
+                    清理历史
+                  </VBtn>
                 </div>
               </template>
             </VCardItem>
             <VDivider />
             <VCardText class="pa-0">
+              <!-- 批量 / 全部操作：取消仅作用于等待中/运行中，删除仅作用于非运行中 -->
+              <div class="vt-queue-actions" data-testid="queue-actions">
+                <VBtn
+                  size="small"
+                  variant="tonal"
+                  color="warning"
+                  prepend-icon="mdi-cancel"
+                  class="vt-batch-cancel"
+                  data-testid="batch-cancel"
+                  :disabled="!canCancelSelected"
+                  @click="requestCancelSelected"
+                >
+                  取消所选（{{ selectedCount }}）
+                </VBtn>
+                <VBtn
+                  size="small"
+                  variant="tonal"
+                  color="error"
+                  prepend-icon="mdi-delete-sweep-outline"
+                  class="vt-batch-remove"
+                  data-testid="batch-remove"
+                  :disabled="!canRemoveSelected"
+                  @click="requestRemoveSelected"
+                >
+                  删除所选（{{ selectedCount }}）
+                </VBtn>
+                <VDivider vertical class="vt-queue-actions-divider" />
+                <VBtn
+                  size="small"
+                  variant="tonal"
+                  color="warning"
+                  prepend-icon="mdi-stop-circle-outline"
+                  class="vt-cancel-all"
+                  data-testid="cancel-all"
+                  :disabled="!canCancelAll"
+                  @click="requestCancelAll"
+                >
+                  取消全部
+                </VBtn>
+                <VBtn
+                  size="small"
+                  variant="tonal"
+                  color="error"
+                  prepend-icon="mdi-delete-alert-outline"
+                  class="vt-remove-all"
+                  data-testid="remove-all"
+                  :disabled="!canRemoveAll"
+                  @click="requestRemoveAll"
+                >
+                  删除全部
+                </VBtn>
+                <VBtn
+                  size="small"
+                  variant="text"
+                  prepend-icon="mdi-close-box-multiple-outline"
+                  class="vt-clear-selection"
+                  data-testid="clear-selection"
+                  :disabled="!hasSelection"
+                  @click="clearJobSelection"
+                >
+                  清除选择
+                </VBtn>
+                <span class="text-caption text-medium-emphasis vt-selection-count" data-testid="selection-count">
+                  {{ selectedCount ? `已选 ${selectedCount} 个任务` : '勾选任务后可批量操作' }}
+                </span>
+              </div>
               <VAlert v-if="errors.jobs" type="warning" variant="tonal" density="compact" class="ma-3">
                 {{ errors.jobs }}
               </VAlert>
@@ -1221,6 +1599,18 @@ onBeforeUnmount(() => {
                 <VTable density="compact" hover class="vt-jobs-table">
                   <thead>
                     <tr>
+                      <th class="text-center vt-select-cell" style="width: 48px;">
+                        <VCheckbox
+                          :model-value="pageAllSelected"
+                          :indeterminate="pageSomeSelected"
+                          density="compact"
+                          hide-details
+                          aria-label="选择当前页任务"
+                          class="vt-select-page"
+                          data-testid="select-page"
+                          @update:model-value="togglePageSelection"
+                        />
+                      </th>
                       <th class="text-start">文件</th>
                       <th class="text-start" style="width: 200px;">状态 / 进度</th>
                       <th class="text-start" style="width: 180px;">编码方案</th>
@@ -1230,7 +1620,18 @@ onBeforeUnmount(() => {
                     </tr>
                   </thead>
                   <tbody>
-                    <tr v-for="job in pagedJobs" :key="job.id">
+                    <tr v-for="job in pagedJobs" :key="job.id" class="vt-job-row" :data-job-id="job.id">
+                      <td class="text-center vt-select-cell">
+                        <VCheckbox
+                          :model-value="selectedSet.has(job.id)"
+                          density="compact"
+                          hide-details
+                          :aria-label="`选择 ${baseName(job.source)}`"
+                          class="vt-job-select"
+                          :data-job-id="job.id"
+                          @update:model-value="value => toggleJobSelection(job.id, value)"
+                        />
+                      </td>
                       <td class="vt-path-cell">
                         <div class="text-body-2">{{ baseName(job.source) }}</div>
                         <div class="vt-path text-caption">{{ job.source }}</div>
@@ -1300,6 +1701,8 @@ onBeforeUnmount(() => {
                             size="x-small"
                             variant="tonal"
                             color="warning"
+                            class="vt-row-cancel"
+                            :data-job-id="job.id"
                             :loading="actionJobId === job.id"
                             @click="jobAction('cancel', job)"
                           >
@@ -1310,6 +1713,8 @@ onBeforeUnmount(() => {
                             size="x-small"
                             variant="tonal"
                             color="primary"
+                            class="vt-row-retry"
+                            :data-job-id="job.id"
                             :loading="actionJobId === job.id"
                             @click="jobAction('retry', job)"
                           >
@@ -1320,6 +1725,8 @@ onBeforeUnmount(() => {
                             size="x-small"
                             variant="text"
                             color="error"
+                            class="vt-row-remove"
+                            :data-job-id="job.id"
                             :loading="actionJobId === job.id"
                             @click="jobAction('remove', job)"
                           >
@@ -1375,6 +1782,21 @@ onBeforeUnmount(() => {
       :api="api"
       :plugin-id="pluginId"
       @add="appendScannedPaths"
+    />
+
+    <ConfirmDialog
+      :model-value="confirmDialog.open"
+      :title="confirmDialog.title"
+      :message="confirmDialog.message"
+      :items="confirmDialog.items"
+      :warnings="confirmDialog.warnings"
+      :confirm-text="confirmDialog.confirmText"
+      :confirm-color="confirmDialog.confirmColor"
+      :loading="confirmDialog.loading"
+      :error="confirmDialog.error"
+      @update:model-value="value => { if (!value) closeConfirmDialog() }"
+      @cancel="closeConfirmDialog"
+      @confirm="submitConfirmDialog"
     />
   </div>
 </template>
@@ -1501,6 +1923,29 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.vt-queue-actions {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+}
+
+.vt-queue-actions-divider {
+  height: 20px;
+  margin: 0 2px;
+}
+
+.vt-selection-count {
+  margin-left: 4px;
+}
+
+.vt-select-cell {
+  padding-bottom: 0 !important;
+  padding-top: 0 !important;
+  width: 48px;
 }
 
 .vt-queue-pager {

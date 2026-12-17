@@ -23,7 +23,7 @@ from .config import (
     PluginConfig,
 )
 from .scanner import MediaScanner, detect_library_roots
-from .transcoder import TranscodeManager
+from .transcoder import TranscodeManager, normalize_job_ids
 
 
 class VideoTranscoder(_PluginBase):
@@ -43,7 +43,7 @@ class VideoTranscoder(_PluginBase):
     # 主题色（NVIDIA 绿）
     plugin_color = "#76B900"
     # 插件版本
-    plugin_version = "1.2.2"
+    plugin_version = "1.2.3"
     # 插件作者
     plugin_author = "zongren"
     # 作者主页
@@ -629,8 +629,8 @@ class VideoTranscoder(_PluginBase):
                                         "props": {
                                             "model": "filename_suffix",
                                             "label": "文件名后缀",
-                                            "placeholder": ".transcoded",
-                                            "hint": "同目录输出时必须填写；留空并开启“成功后删除源文件”时会先写临时文件、校验通过后原地替换源文件",
+                                            "placeholder": "留空 = 原地替换（默认）",
+                                            "hint": "默认留空：同目录输出且开启“成功后删除源文件”时原地替换源文件（先写临时文件、校验通过后原子替换）；填写后缀（如 .transcoded）则保留源文件；指定目录输出时可留空",
                                             "persistent-hint": True,
                                         },
                                     }
@@ -665,7 +665,7 @@ class VideoTranscoder(_PluginBase):
                                             "model": "remove_source",
                                             "label": "成功后删除源文件",
                                             "color": "warning",
-                                            "hint": "仅在输出文件通过校验后删除；默认关闭，请谨慎开启",
+                                            "hint": "默认开启：仅在输出文件通过校验后删除源文件（文件名后缀留空时即原地替换源文件）；关闭后同目录输出需填写文件名后缀，否则自动回退为 .transcoded",
                                             "persistent-hint": True,
                                         },
                                     }
@@ -720,7 +720,7 @@ class VideoTranscoder(_PluginBase):
                             "density": "compact",
                             "class": "mt-3",
                         },
-                        "text": "“成功后删除源文件”会永久删除原片；插件会先确认输出文件可被 ffprobe 正常读取。建议先关闭该选项验证输出，再按需开启。",
+                        "text": "默认行为是原地替换源文件：文件名后缀留空且“成功后删除源文件”开启时，插件先写临时文件、确认输出可被 ffprobe 正常读取后再原子替换源文件；如需保留原片，请填写文件名后缀（如 .transcoded）或关闭“成功后删除源文件”。",
                     },
                 ],
             }
@@ -790,6 +790,20 @@ class VideoTranscoder(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
                 "summary": "移除任务记录",
+            },
+            {
+                "path": "/jobs/cancel",
+                "endpoint": self.api_cancel_jobs,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "批量取消转码任务",
+            },
+            {
+                "path": "/jobs/remove",
+                "endpoint": self.api_remove_jobs,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "批量移除任务记录",
             },
             {
                 "path": "/jobs/clear",
@@ -914,6 +928,50 @@ class VideoTranscoder(_PluginBase):
         except Exception as err:
             logger.error(f"视频转码移除任务失败：{err}")
             return {"success": False, "message": str(err)}
+
+    @staticmethod
+    def _all_requested(payload: Dict[str, Any]) -> bool:
+        """解析批量接口的 ``all`` 开关；兼容布尔、数字与常见字符串写法。"""
+        value = payload.get("all")
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        if isinstance(value, str):
+            return value.strip().lower() in {"1", "true", "yes", "on", "开启", "是"}
+        return False
+
+    def api_cancel_jobs(self, payload: dict = None) -> Dict[str, Any]:
+        """批量取消任务；``all`` 为真时取消全部排队/运行中任务。"""
+        if not self._manager:
+            return self._not_ready()
+        payload = payload if isinstance(payload, dict) else {}
+        try:
+            if self._all_requested(payload):
+                return self._manager.cancel_all()
+            job_ids = normalize_job_ids(payload.get("job_ids"))
+            if not job_ids:
+                return {"success": False, "message": "缺少任务 ID"}
+            return self._manager.cancel_many(job_ids)
+        except Exception as err:
+            logger.error(f"视频转码批量取消任务失败：{err}")
+            return {"success": False, "message": f"取消任务失败：{err}"}
+
+    def api_remove_jobs(self, payload: dict = None) -> Dict[str, Any]:
+        """批量移除任务记录；``all`` 为真时移除全部非运行中记录。"""
+        if not self._manager:
+            return self._not_ready()
+        payload = payload if isinstance(payload, dict) else {}
+        try:
+            if self._all_requested(payload):
+                return self._manager.remove_all()
+            job_ids = normalize_job_ids(payload.get("job_ids"))
+            if not job_ids:
+                return {"success": False, "message": "缺少任务 ID"}
+            return self._manager.remove_many(job_ids)
+        except Exception as err:
+            logger.error(f"视频转码批量移除任务失败：{err}")
+            return {"success": False, "message": f"移除任务失败：{err}"}
 
     def api_clear_jobs(self) -> Dict[str, Any]:
         if not self._manager:

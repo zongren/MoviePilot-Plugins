@@ -13,6 +13,7 @@ import pathlib
 import stat
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -28,6 +29,7 @@ from transcoder import (  # noqa: E402
     TranscodeManager,
     expected_frame_count,
     format_ffmpeg_error,
+    normalize_job_ids,
     parse_number,
     parse_out_time,
     parse_speed,
@@ -241,6 +243,8 @@ class ManagerTest(unittest.TestCase):
             "ffprobe_path": "ffprobe",
             "output_mode": "directory",
             "output_dir": str(self.output),
+            # 输出到独立目录并保留 .transcoded 后缀，便于断言输出文件与源文件
+            "filename_suffix": ".transcoded",
             "acceleration": "auto",
             "notify": True,
         }
@@ -431,6 +435,311 @@ class ManagerTest(unittest.TestCase):
         cleared = manager.clear_finished()
         self.assertTrue(cleared["success"])
         self.assertEqual(cleared["removed"], 1)
+        self.assertEqual(manager.snapshot()["jobs"], [])
+
+    # ------------------------------------------------------------------
+    # 批量取消 / 移除
+    # ------------------------------------------------------------------
+    def batch_job(self, job_id: str, status: str, index: int = 0) -> dict:
+        return {
+            "id": job_id,
+            "source": str(self.root / f"batch-{index}.mkv"),
+            "dest": str(self.output / f"batch-{index}.mkv"),
+            "status": status,
+            "progress": 0,
+            "created_at": float(index),
+            "options": {},
+        }
+
+    def make_batch_manager(self, jobs):
+        """构造只加载给定任务、不启动工作线程的管理器，便于同步验证批量状态机。"""
+        self.batch_saves = []
+        config = self.make_config(acceleration="cpu")
+        persisted = [dict(item) for item in jobs]
+
+        def load():
+            return [dict(item) for item in persisted]
+
+        def save(items):
+            self.batch_saves.append(list(items))
+
+        manager = TranscodeManager(
+            config_getter=lambda: config,
+            load_jobs=load,
+            save_jobs=save,
+            probe_func=lambda ffprobe, path: (fake_media(path), ""),
+            caps_func=lambda ffmpeg, ffprobe, force=False, log=None: fake_caps(),
+            verify_func=lambda path: (True, ""),
+        )
+        self.manager = manager
+        return manager
+
+    def mark_running(self, manager, job_ids):
+        """把已加载的排队任务切换为运行中并挂上取消事件。"""
+        events = {}
+        targets = set(job_ids)
+        with manager._lock:
+            for job in manager._jobs:
+                if job["id"] in targets:
+                    job["status"] = "running"
+                    event = threading.Event()
+                    manager._cancel_events[job["id"]] = event
+                    events[job["id"]] = event
+        return events
+
+    def test_normalize_job_ids(self):
+        self.assertEqual(normalize_job_ids(None), [])
+        self.assertEqual(normalize_job_ids(""), [])
+        self.assertEqual(normalize_job_ids("a, b\na"), ["a", "b"])
+        self.assertEqual(normalize_job_ids(["b", "a", "b", "", None]), ["b", "a"])
+        self.assertEqual(normalize_job_ids(("a", "b")), ["a", "b"])
+        self.assertEqual(normalize_job_ids({"a"}), ["a"])
+
+    def test_cancel_many_handles_mixed_states(self):
+        manager = self.make_batch_manager(
+            [
+                self.batch_job("q1", "queued", 1),
+                self.batch_job("q2", "queued", 2),
+                self.batch_job("r1", "queued", 3),
+                self.batch_job("done", "completed", 4),
+                self.batch_job("failed", "failed", 5),
+            ]
+        )
+        events = self.mark_running(manager, ["r1"])
+        result = manager.cancel_many(["q1", "q1", "r1", "done", "missing"])
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["cancelled"], 1)
+        self.assertEqual(result["stopping"], 1)
+        self.assertEqual(result["skipped"], 1)
+        self.assertEqual(result["not_found"], 1)
+        self.assertIn("已取消 1 个排队任务", result["message"])
+        self.assertIn("正在停止 1 个运行中任务", result["message"])
+        self.assertIn("跳过 1 个不可取消任务", result["message"])
+        self.assertIn("1 个任务不存在", result["message"])
+        jobs = {job["id"]: job for job in manager.snapshot()["jobs"]}
+        self.assertEqual(jobs["q1"]["status"], "cancelled")
+        self.assertEqual(jobs["q1"]["error"], "用户取消")
+        self.assertIsNotNone(jobs["q1"]["finished_at"])
+        self.assertFalse(jobs["q1"]["cancel_requested"])
+        self.assertEqual(jobs["q2"]["status"], "queued")
+        self.assertEqual(jobs["r1"]["status"], "running")
+        self.assertTrue(jobs["r1"]["cancel_requested"])
+        self.assertTrue(events["r1"].is_set())
+        self.assertEqual(jobs["done"]["status"], "completed")
+        self.assertEqual(jobs["failed"]["status"], "failed")
+        # 持久化快照里排队任务已是 cancelled，运行中任务已带取消标记
+        saved = {job["id"]: job for job in self.batch_saves[-1]}
+        self.assertEqual(saved["q1"]["status"], "cancelled")
+        self.assertEqual(saved["q1"]["error"], "用户取消")
+        self.assertIsNotNone(saved["q1"]["finished_at"])
+        self.assertTrue(saved["r1"]["cancel_requested"])
+        self.assertEqual(saved["q2"]["status"], "queued")
+
+    def test_cancel_many_noop_cases(self):
+        manager = self.make_batch_manager(
+            [
+                self.batch_job("done", "completed", 1),
+                self.batch_job("failed", "failed", 2),
+                self.batch_job("cancelled", "cancelled", 3),
+            ]
+        )
+        skipped = manager.cancel_many(["done", "failed", "cancelled"])
+        self.assertFalse(skipped["success"])
+        self.assertEqual(
+            (
+                skipped["cancelled"],
+                skipped["stopping"],
+                skipped["skipped"],
+                skipped["not_found"],
+            ),
+            (0, 0, 3, 0),
+        )
+        self.assertEqual(skipped["message"], "所选任务均不可取消")
+        self.assertEqual(self.batch_saves, [])
+
+        unknown = manager.cancel_many(["nope1", "nope2"])
+        self.assertFalse(unknown["success"])
+        self.assertEqual(unknown["not_found"], 2)
+        self.assertEqual(unknown["message"], "所选任务不存在")
+
+        mixed = manager.cancel_many(["done", "nope"])
+        self.assertFalse(mixed["success"])
+        self.assertEqual(mixed["skipped"], 1)
+        self.assertEqual(mixed["not_found"], 1)
+        self.assertIn("所选任务均不可取消", mixed["message"])
+        self.assertIn("1 个任务不存在", mixed["message"])
+
+        empty = manager.cancel_many([])
+        self.assertFalse(empty["success"])
+        self.assertEqual(empty["message"], "没有可取消的任务")
+        invalid = manager.cancel_many([None, "", "  "])
+        self.assertFalse(invalid["success"])
+        self.assertEqual(invalid["message"], "没有可取消的任务")
+        self.assertEqual(self.batch_saves, [])
+
+    def test_cancel_all_cancels_queued_and_running(self):
+        manager = self.make_batch_manager(
+            [
+                self.batch_job("q1", "queued", 1),
+                self.batch_job("q2", "queued", 2),
+                self.batch_job("r1", "queued", 3),
+                self.batch_job("done", "completed", 4),
+            ]
+        )
+        events = self.mark_running(manager, ["r1"])
+        result = manager.cancel_all()
+        self.assertEqual(
+            set(result),
+            {"success", "cancelled", "stopping", "skipped", "not_found", "message"},
+        )
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["cancelled"], 2)
+        self.assertEqual(result["stopping"], 1)
+        self.assertEqual(result["skipped"], 0)
+        self.assertEqual(result["not_found"], 0)
+        self.assertIn("已取消 2 个排队任务", result["message"])
+        self.assertIn("正在停止 1 个运行中任务", result["message"])
+        jobs = {job["id"]: job for job in manager.snapshot()["jobs"]}
+        self.assertEqual(jobs["q1"]["status"], "cancelled")
+        self.assertEqual(jobs["q2"]["status"], "cancelled")
+        self.assertEqual(jobs["q1"]["error"], "用户取消")
+        self.assertIsNotNone(jobs["q2"]["finished_at"])
+        self.assertTrue(jobs["r1"]["cancel_requested"])
+        self.assertTrue(events["r1"].is_set())
+        self.assertEqual(jobs["done"]["status"], "completed")
+        saved = {job["id"]: job for job in self.batch_saves[-1]}
+        self.assertEqual(saved["q1"]["status"], "cancelled")
+        self.assertEqual(saved["q2"]["status"], "cancelled")
+        self.assertTrue(saved["r1"]["cancel_requested"])
+
+    def test_cancel_all_without_actionable_jobs(self):
+        manager = self.make_batch_manager([self.batch_job("done", "completed", 1)])
+        expected = {
+            "success": False,
+            "message": "没有可取消的任务",
+            "cancelled": 0,
+            "stopping": 0,
+            "skipped": 0,
+            "not_found": 0,
+        }
+        self.assertEqual(manager.cancel_all(), expected)
+        empty_manager = self.make_batch_manager([])
+        self.assertEqual(empty_manager.cancel_all(), expected)
+        self.assertEqual(self.batch_saves, [])
+
+    def test_remove_many_removes_non_running_and_skips_running(self):
+        manager = self.make_batch_manager(
+            [
+                self.batch_job("q1", "queued", 1),
+                self.batch_job("c1", "completed", 2),
+                self.batch_job("f1", "failed", 3),
+                self.batch_job("x1", "cancelled", 4),
+                self.batch_job("r1", "queued", 5),
+            ]
+        )
+        self.mark_running(manager, ["r1"])
+        result = manager.remove_many(["q1", "q1", "c1", "f1", "x1", "r1", "missing"])
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["removed"], 4)
+        self.assertEqual(result["skipped"], 1)
+        self.assertEqual(result["not_found"], 1)
+        self.assertIn("已移除 4 条任务记录", result["message"])
+        self.assertIn("跳过 1 个运行中任务", result["message"])
+        self.assertIn("1 个任务不存在", result["message"])
+        self.assertEqual([job["id"] for job in manager.snapshot()["jobs"]], ["r1"])
+        self.assertEqual([job["id"] for job in self.batch_saves[-1]], ["r1"])
+
+        # 只选运行中任务：全部跳过，success 为 False
+        only_running = manager.remove_many(["r1"])
+        self.assertFalse(only_running["success"])
+        self.assertEqual(only_running["removed"], 0)
+        self.assertEqual(only_running["skipped"], 1)
+        self.assertEqual(only_running["not_found"], 0)
+        self.assertEqual(only_running["message"], "所选任务正在运行，请先取消后再删除")
+        self.assertEqual([job["id"] for job in manager.snapshot()["jobs"]], ["r1"])
+
+        # 运行中 + 不存在：提示先取消，同时说明不存在的数量
+        mixed = manager.remove_many(["r1", "ghost"])
+        self.assertFalse(mixed["success"])
+        self.assertEqual(mixed["skipped"], 1)
+        self.assertEqual(mixed["not_found"], 1)
+        self.assertIn("所选任务正在运行，请先取消后再删除", mixed["message"])
+        self.assertIn("1 个任务不存在", mixed["message"])
+
+    def test_remove_many_noop_cases(self):
+        manager = self.make_batch_manager([self.batch_job("done", "completed", 1)])
+        unknown = manager.remove_many(["nope1", "nope2"])
+        self.assertFalse(unknown["success"])
+        self.assertEqual(unknown["removed"], 0)
+        self.assertEqual(unknown["skipped"], 0)
+        self.assertEqual(unknown["not_found"], 2)
+        self.assertEqual(unknown["message"], "所选任务不存在")
+        self.assertEqual(self.batch_saves, [])
+
+        empty = manager.remove_many([])
+        self.assertFalse(empty["success"])
+        self.assertEqual(empty["message"], "没有可移除的任务记录")
+        invalid = manager.remove_many([None, "", "  "])
+        self.assertFalse(invalid["success"])
+        self.assertEqual(invalid["message"], "没有可移除的任务记录")
+        self.assertEqual(self.batch_saves, [])
+        self.assertEqual(len(manager.snapshot()["jobs"]), 1)
+
+    def test_remove_all_removes_non_running_records(self):
+        manager = self.make_batch_manager(
+            [
+                self.batch_job("q1", "queued", 1),
+                self.batch_job("c1", "completed", 2),
+                self.batch_job("f1", "failed", 3),
+                self.batch_job("x1", "cancelled", 4),
+                self.batch_job("r1", "queued", 5),
+            ]
+        )
+        self.mark_running(manager, ["r1"])
+        result = manager.remove_all()
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["removed"], 4)
+        self.assertEqual(result["skipped"], 1)
+        self.assertEqual(result["not_found"], 0)
+        self.assertIn("已移除 4 条任务记录", result["message"])
+        self.assertIn("跳过 1 个运行中任务", result["message"])
+        self.assertEqual([job["id"] for job in manager.snapshot()["jobs"]], ["r1"])
+        self.assertEqual([job["id"] for job in self.batch_saves[-1]], ["r1"])
+
+        # 仅剩运行中任务：不可移除，返回 skipped 计数
+        only_running = manager.remove_all()
+        self.assertFalse(only_running["success"])
+        self.assertEqual(only_running["removed"], 0)
+        self.assertEqual(only_running["skipped"], 1)
+        self.assertEqual(only_running["not_found"], 0)
+        self.assertIn("仅剩运行中的任务，请先取消后再删除", only_running["message"])
+        self.assertIn("1", only_running["message"])
+        self.assertEqual([job["id"] for job in manager.snapshot()["jobs"]], ["r1"])
+
+    def test_remove_all_noop_cases(self):
+        manager = self.make_batch_manager([])
+        self.assertEqual(
+            manager.remove_all(),
+            {
+                "success": False,
+                "removed": 0,
+                "skipped": 0,
+                "not_found": 0,
+                "message": "没有可移除的任务记录",
+            },
+        )
+        self.assertEqual(self.batch_saves, [])
+
+    def test_single_cancel_and_remove_remain_compatible(self):
+        manager = self.make_batch_manager([self.batch_job("q1", "queued", 1)])
+        cancelled = manager.cancel("q1")
+        self.assertTrue(cancelled["success"])
+        self.assertEqual(cancelled["message"], "已取消")
+        job = manager.snapshot()["jobs"][0]
+        self.assertEqual(job["status"], "cancelled")
+        self.assertEqual(job["error"], "用户取消")
+        removed = manager.remove("q1")
+        self.assertTrue(removed["success"])
         self.assertEqual(manager.snapshot()["jobs"], [])
 
     def test_persisted_running_job_marked_failed(self):
@@ -706,10 +1015,43 @@ class ManagerTest(unittest.TestCase):
                 "codec": "h264",
                 "output_mode": "sibling",
                 "filename_suffix": "",
+                "remove_source": False,
             },
         )
         self.assertFalse(result["success"])
         self.assertIn("原地替换", result["message"])
+
+    def test_default_options_inplace_replace(self):
+        """默认配置（空后缀 + 成功后删除源文件）端到端原地替换源文件。"""
+        config = PluginConfig.from_dict(
+            {
+                "enabled": True,
+                "allowed_roots": [str(self.root)],
+                "ffmpeg_path": str(self.fake_ffmpeg),
+                "ffprobe_path": "ffprobe",
+                "acceleration": "cpu",
+            }
+        )
+        self.assertEqual(config.output_mode, "sibling")
+        self.assertEqual(config.filename_suffix, "")
+        self.assertTrue(config.remove_source)
+        manager = self.make_manager(config)
+        # 不显式指定后缀与删除源文件，完全使用插件默认值
+        result = manager.add_jobs([str(self.source)], {"container": "mkv", "codec": "h264"})
+        self.assertTrue(result["success"], result)
+        created = result["created"][0]
+        self.assertEqual(created["options"]["filename_suffix"], "")
+        self.assertTrue(created["options"]["remove_source"])
+        self.assertEqual(pathlib.Path(created["dest"]).resolve(), self.source.resolve())
+        job = self.wait_status({"completed", "failed", "cancelled"})
+        self.assertEqual(job["status"], "completed", job)
+        self.assertEqual(self.source.read_bytes(), b"fake-encoded-output")
+        leftovers = sorted(
+            item.name
+            for item in self.root.iterdir()
+            if item.is_file() and item.name.startswith("source")
+        )
+        self.assertEqual(leftovers, ["source.mkv"])
 
 
 if __name__ == "__main__":

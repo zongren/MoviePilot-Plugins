@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
 import {
+  asNumber,
   baseName,
   errorMessage,
   formatSize,
@@ -36,16 +37,82 @@ const selected = ref([])
 const keyword = ref('')
 const videoOnly = ref(true)
 const isSmall = ref(false)
+const sortKey = ref('name')
+const sortDir = ref('asc')
+
+const SORT_KEYS = ['name', 'size', 'modify_time']
+
+function compareEntries(left, right, key) {
+  if (key === 'name') {
+    return String(left?.name || '').localeCompare(
+      String(right?.name || ''),
+      undefined,
+      { numeric: true, sensitivity: 'base' },
+    )
+  }
+  const field = key === 'size' ? 'size' : 'modify_time'
+  const a = asNumber(left?.[field], 0)
+  const b = asNumber(right?.[field], 0)
+  if (a === b) return 0
+  return a < b ? -1 : 1
+}
+
+// 稳定排序：比较结果相同的条目保持后端原始顺序
+function sortEntries(list) {
+  const factor = sortDir.value === 'desc' ? -1 : 1
+  const key = sortKey.value
+  return list
+    .map((item, index) => ({ item, index }))
+    .sort((left, right) => {
+      const result = compareEntries(left.item, right.item, key)
+      return result !== 0 ? result * factor : left.index - right.index
+    })
+    .map(entry => entry.item)
+}
+
+function sortIcon(key) {
+  if (sortKey.value !== key) return 'mdi-unfold-more-horizontal'
+  return sortDir.value === 'desc' ? 'mdi-arrow-down' : 'mdi-arrow-up'
+}
+
+function ariaSort(key) {
+  if (sortKey.value !== key) return 'none'
+  return sortDir.value === 'desc' ? 'descending' : 'ascending'
+}
+
+function sortTitle(key, label) {
+  if (sortKey.value === key) {
+    return sortDir.value === 'desc' ? `按${label}升序排序` : `按${label}降序排序`
+  }
+  const direction = key === 'modify_time' ? '降序' : '升序'
+  return `按${label}${direction}排序`
+}
+
+// 切换排序列：修改时间首次点击按最新优先（降序），其余列首次点击升序；
+// 再次点击当前列在升序/降序之间切换。
+function toggleSort(key) {
+  if (!SORT_KEYS.includes(key)) return
+  if (sortKey.value === key) {
+    sortDir.value = sortDir.value === 'asc' ? 'desc' : 'asc'
+    return
+  }
+  sortKey.value = key
+  sortDir.value = key === 'modify_time' ? 'desc' : 'asc'
+}
 
 const visibleEntries = computed(() => {
   const text = keyword.value.trim().toLowerCase()
-  return entries.value.filter(item => {
+  const filtered = entries.value.filter(item => {
     if (!item || !item.name) return false
     const isDir = item.type === 'dir'
     if (!isDir && videoOnly.value && !isVideoFile(item.name)) return false
     if (text && !item.name.toLowerCase().includes(text)) return false
     return true
   })
+  // 目录始终排在文件之前，两个分组各自按当前列排序
+  const directories = filtered.filter(item => item.type === 'dir')
+  const files = filtered.filter(item => item.type !== 'dir')
+  return [...sortEntries(directories), ...sortEntries(files)]
 })
 
 const crumbs = computed(() => {
@@ -180,6 +247,8 @@ watch(() => props.modelValue, opened => {
   if (!opened) return
   selected.value = []
   keyword.value = ''
+  sortKey.value = 'name'
+  sortDir.value = 'asc'
   updateSmallScreen()
   activeStorage.value = props.storage || 'local'
   loadStorages()
@@ -276,14 +345,59 @@ onMounted(updateSmallScreen)
         <VTable v-else density="compact" hover class="vt-picker-table">
           <thead>
             <tr>
-              <th class="text-start" style="width: 56px;">选择</th>
-              <th class="text-start">名称</th>
-              <th class="text-start" style="width: 110px;">大小</th>
-              <th class="text-start" style="width: 180px;">修改时间</th>
+              <th class="text-start" style="width: 56px;" scope="col">选择</th>
+              <th class="text-start" scope="col" :aria-sort="ariaSort('name')">
+                <button
+                  type="button"
+                  class="vt-sort-btn"
+                  data-sort-key="name"
+                  :data-sort-icon="sortIcon('name')"
+                  :title="sortTitle('name', '名称')"
+                  :aria-label="sortTitle('name', '名称')"
+                  @click="toggleSort('name')"
+                >
+                  <span>名称</span>
+                  <VIcon size="16" class="vt-sort-icon" :icon="sortIcon('name')" />
+                </button>
+              </th>
+              <th class="text-start" style="width: 110px;" scope="col" :aria-sort="ariaSort('size')">
+                <button
+                  type="button"
+                  class="vt-sort-btn"
+                  data-sort-key="size"
+                  :data-sort-icon="sortIcon('size')"
+                  :title="sortTitle('size', '大小')"
+                  :aria-label="sortTitle('size', '大小')"
+                  @click="toggleSort('size')"
+                >
+                  <span>大小</span>
+                  <VIcon size="16" class="vt-sort-icon" :icon="sortIcon('size')" />
+                </button>
+              </th>
+              <th class="text-start" style="width: 180px;" scope="col" :aria-sort="ariaSort('modify_time')">
+                <button
+                  type="button"
+                  class="vt-sort-btn"
+                  data-sort-key="modify_time"
+                  :data-sort-icon="sortIcon('modify_time')"
+                  :title="sortTitle('modify_time', '修改时间')"
+                  :aria-label="sortTitle('modify_time', '修改时间')"
+                  @click="toggleSort('modify_time')"
+                >
+                  <span>修改时间</span>
+                  <VIcon size="16" class="vt-sort-icon" :icon="sortIcon('modify_time')" />
+                </button>
+              </th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="item in visibleEntries" :key="itemPath(item)">
+            <tr
+              v-for="item in visibleEntries"
+              :key="itemPath(item)"
+              class="vt-picker-row"
+              :data-entry-name="item.name"
+              :data-entry-type="item.type || 'file'"
+            >
               <td>
                 <VCheckbox
                   :model-value="isSelected(item)"
@@ -389,6 +503,31 @@ onMounted(updateSmallScreen)
   cursor: pointer;
   display: flex;
   gap: 6px;
+}
+
+.vt-sort-btn {
+  align-items: center;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  font: inherit;
+  gap: 4px;
+  justify-content: flex-start;
+  padding: 0;
+  text-transform: none;
+  width: 100%;
+}
+
+.vt-sort-btn:hover,
+.vt-sort-btn:focus-visible {
+  color: rgb(var(--v-theme-primary));
+}
+
+.vt-sort-btn:focus-visible {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: 2px;
 }
 
 .vt-picker-actions {

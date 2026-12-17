@@ -41,11 +41,11 @@ from scanner import (  # noqa: E402
     resolution_rank,
 )
 
-# 契约要求的 rows 字段集合（v1.2.2 起增加分组字段）
+# 契约要求的 rows 字段集合（v1.2.2 起增加分组字段；修改时间列增加 modify_time）
 ROW_FIELDS = {
     "path", "name", "directory", "width", "height", "resolution",
     "resolution_class", "resolution_label", "fps", "fps_text",
-    "bit_rate", "bit_rate_text", "size", "size_text", "duration",
+    "bit_rate", "bit_rate_text", "size", "size_text", "modify_time", "duration",
     "duration_text", "codec", "codec_label", "bit_depth", "hdr", "container",
     "group_key", "group_label", "group_path", "group_media_type",
 }
@@ -821,6 +821,43 @@ class MediaScannerTest(ScannerTestBase):
         ranks = [RESOLUTION_RANKS[row["resolution_class"]] for row in rows]
         self.assertEqual(ranks, sorted(ranks, reverse=True))
         self.assertGreaterEqual(rows[0]["bit_rate"], rows[2]["bit_rate"])
+
+    def test_rows_include_modify_time(self):
+        names = ["older.mkv", "newer.mkv", "middle.mkv"]
+        paths = self.write_videos(*names)
+        mtimes = {
+            "older.mkv": 1_600_000_000,
+            "newer.mkv": 1_600_000_300,
+            "middle.mkv": 1_600_000_150,
+        }
+        for path in paths:
+            stamp = mtimes[path.name]
+            os.utime(path, (stamp, stamp))
+        expected = {path.name: int(os.stat(path).st_mtime) for path in paths}
+        # 三个时间戳必须互不相同，避免测试退化成恒等断言
+        self.assertEqual(len(set(expected.values())), 3)
+
+        probe = FakeProbe(media={name: make_summary() for name in names})
+        instance = self.new_scanner(probe)
+        finished = self.start_and_wait(instance, [str(self.root)])
+        rows = {row["name"]: row for row in finished["rows"]}
+        self.assertEqual(set(rows), set(names))
+        for name, expected_mtime in expected.items():
+            self.assertIsInstance(rows[name]["modify_time"], int)
+            self.assertEqual(rows[name]["modify_time"], expected_mtime)
+        # 新增字段不改变既有后端排序（同分辨率/码率时按 path 升序）
+        self.assertEqual(
+            [row["name"] for row in finished["rows"]],
+            ["middle.mkv", "newer.mkv", "older.mkv"],
+        )
+
+    def test_summary_row_modify_time_falls_back_to_zero(self):
+        summary = make_summary(path="/medias/missing.mkv")
+        with mock.patch.object(scanner.os, "stat", side_effect=OSError("stat failed")):
+            row = scanner._summary_row(summary, "/medias/missing.mkv")
+        self.assertEqual(row["path"], "/medias/missing.mkv")
+        self.assertEqual(row["modify_time"], 0)
+        self.assertIsInstance(row["modify_time"], int)
 
     def test_filters_applied(self):
         self.write_videos("a.mkv", "b.mkv", "c.mkv")
